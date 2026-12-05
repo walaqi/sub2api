@@ -443,7 +443,9 @@ func TestAccountHandlerSyncUpstreamModelsPreviewUsesProvidedModelMapping(t *test
 		Data service.UpstreamModelCatalog `json:"data"`
 	}
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	require.Equal(t, []string{"glm-5.3"}, resp.Data.Models)
+	require.NotNil(t, resp.Data.Models)
+	require.Empty(t, resp.Data.Models, "mapping targets are metadata-only when the upstream cannot list live IDs")
+	require.Contains(t, rec.Body.String(), `"models":[]`)
 	require.Equal(t, []string{"low", "high"}, resp.Data.Metadata["glm-5.3"].SupportedReasoningLevels)
 }
 

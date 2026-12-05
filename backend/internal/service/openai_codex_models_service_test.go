@@ -403,6 +403,17 @@ func TestBuildCodexModelsManifestKeepsKnownReasoningChoices(t *testing.T) {
 	require.NotEqual(t, "none", firstLevel["effort"])
 }
 
+func TestBuildCodexModelsManifestDoesNotInferGPT6CapabilitiesFromNameAlone(t *testing.T) {
+	t.Parallel()
+
+	body, err := BuildCodexModelsManifest([]string{"gpt-6-luna"})
+	require.NoError(t, err)
+	models := decodeCodexManifestModels(t, body)
+	require.Len(t, models, 1)
+	require.Equal(t, "none", models[0]["default_reasoning_level"])
+	require.Equal(t, []string{"none"}, effortsFromManifestModel(t, models[0]))
+}
+
 // Scenario: 专用图片生成模型不进入 Codex 主模型目录。
 func TestBuildCodexModelsManifestOmitsDedicatedImageModels(t *testing.T) {
 	t.Parallel()
@@ -969,6 +980,60 @@ func TestBuildGroupConfiguredCodexModelsManifestUsesAdministratorConfiguration(t
 	require.True(t, notModified.NotModified)
 	require.Empty(t, notModified.Body)
 	require.Equal(t, manifest.ETag, notModified.ETag)
+}
+
+func TestBuildGroupConfiguredCodexModelsManifestUsesMappedGPT6Snapshot(t *testing.T) {
+	t.Parallel()
+
+	const groupID int64 = 81
+	reasoning := true
+	account := Account{
+		ID:          51,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeOAuth,
+		Status:      StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{
+			"model_mapping": map[string]any{"gpt-5.4-mini": "gpt-6-luna"},
+		},
+	}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"gpt-6-luna": {
+			ID:                       "gpt-6-luna",
+			DisplayName:              "GPT-6 Luna",
+			Description:              "OpenAI efficient reasoning model",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"none", "low", "medium", "high", "xhigh", "max"},
+			InputModalities:          []string{"text", "image"},
+			ContextWindow:            1_050_000,
+		},
+	}})
+	svc := &OpenAIGatewayService{accountRepo: codexModelsVisibilityAccountRepo{
+		byGroup: map[int64][]Account{groupID: {account}},
+	}}
+
+	manifest, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(
+		context.Background(),
+		&Group{
+			ID:       groupID,
+			Platform: PlatformOpenAI,
+			ModelsListConfig: GroupModelsListConfig{
+				Enabled: true,
+				Models:  []string{"gpt-5.4-mini"},
+			},
+		},
+		"",
+	)
+	require.NoError(t, err)
+	require.True(t, configured)
+	models := decodeCodexManifestModels(t, manifest.Body)
+	require.Len(t, models, 1)
+	require.Equal(t, "gpt-5.4-mini", models[0]["slug"])
+	require.Equal(t, "gpt-5.4-mini", models[0]["display_name"])
+	require.Equal(t, "low", models[0]["default_reasoning_level"])
+	require.Equal(t, []string{"none", "low", "medium", "high", "xhigh", "max"}, effortsFromManifestModel(t, models[0]))
+	require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+	require.EqualValues(t, 1_050_000, models[0]["context_window"])
 }
 
 // Scenario: OpenAI 通配映射展开组内精确选择，但不发布通配符 slug。

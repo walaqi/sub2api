@@ -169,7 +169,7 @@ func intersectUpstreamModelMetadata(modelID string, candidates []UpstreamModelMe
 					}
 				}
 				if !stringSliceContains(levels, sharedDefault) {
-					sharedDefault = levels[0]
+					sharedDefault = ""
 				}
 				result.DefaultReasoningLevel = sharedDefault
 			}
@@ -242,7 +242,15 @@ func applyUpstreamModelMetadataToCodexDescriptor(
 		} else {
 			defaultLevel := normalizeReasoningLevel(metadata.DefaultReasoningLevel)
 			if !stringSliceContains(levels, defaultLevel) {
-				defaultLevel = levels[0]
+				if descriptor.DefaultReasoningLevel != nil {
+					fallback := normalizeReasoningLevel(*descriptor.DefaultReasoningLevel)
+					if fallback != "none" && stringSliceContains(levels, fallback) {
+						defaultLevel = fallback
+					}
+				}
+			}
+			if !stringSliceContains(levels, defaultLevel) {
+				defaultLevel = defaultReasoningLevelFromSupported(levels)
 			}
 			descriptor.DefaultReasoningLevel = &defaultLevel
 			descriptor.SupportedReasoningLevels = make([]configuredCodexReasoningLevel, 0, len(levels))
@@ -281,6 +289,8 @@ func configuredCodexReasoningLevelDescription(level string) string {
 		return "Extra-high reasoning depth for difficult tasks"
 	case "max":
 		return "Maximum reasoning depth for complex tasks"
+	case "ultra":
+		return "Maximum reasoning with automatic task delegation"
 	default:
 		return "Reasoning effort supported by the upstream model"
 	}

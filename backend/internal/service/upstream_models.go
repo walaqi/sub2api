@@ -36,6 +36,13 @@ type UpstreamModelMetadata struct {
 	InputModalities          []string `json:"input_modalities,omitempty"`
 	ContextWindow            int64    `json:"context_window,omitempty"`
 	MaxOutputTokens          int64    `json:"max_output_tokens,omitempty"`
+
+	reasoningObserved                bool
+	defaultReasoningLevelObserved    bool
+	supportedReasoningLevelsObserved bool
+	inputModalitiesObserved          bool
+	contextWindowObserved            bool
+	maxOutputTokensObserved          bool
 }
 
 type UpstreamModelMetadataSnapshot struct {
@@ -63,13 +70,46 @@ type modelsDevProvider struct {
 }
 
 type modelsDevModel struct {
-	ID               string                     `json:"id"`
-	Name             string                     `json:"name"`
-	Description      string                     `json:"description"`
-	Reasoning        *bool                      `json:"reasoning"`
-	ReasoningOptions []modelsDevReasoningOption `json:"reasoning_options"`
-	Modalities       modelsDevModalities        `json:"modalities"`
-	Limit            modelsDevLimit             `json:"limit"`
+	ID                    string                     `json:"id"`
+	Name                  string                     `json:"name"`
+	Description           string                     `json:"description"`
+	Reasoning             *bool                      `json:"reasoning"`
+	DefaultReasoningLevel string                     `json:"default_reasoning_level"`
+	ReasoningOptions      []modelsDevReasoningOption `json:"reasoning_options"`
+	Modalities            modelsDevModalities        `json:"modalities"`
+	Limit                 modelsDevLimit             `json:"limit"`
+
+	reasoningObserved             bool
+	defaultReasoningLevelObserved bool
+	reasoningOptionsObserved      bool
+	inputModalitiesObserved       bool
+	contextWindowObserved         bool
+	maxOutputTokensObserved       bool
+}
+
+func (m *modelsDevModel) UnmarshalJSON(data []byte) error {
+	type modelAlias modelsDevModel
+	var decoded modelAlias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	*m = modelsDevModel(decoded)
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	_, m.reasoningObserved = fields["reasoning"]
+	_, m.defaultReasoningLevelObserved = fields["default_reasoning_level"]
+	_, m.reasoningOptionsObserved = fields["reasoning_options"]
+	if raw, ok := fields["modalities"]; ok {
+		m.inputModalitiesObserved = jsonObjectHasField(raw, "input")
+	}
+	if raw, ok := fields["limit"]; ok {
+		m.contextWindowObserved = jsonObjectHasField(raw, "context")
+		m.maxOutputTokensObserved = jsonObjectHasField(raw, "output")
+	}
+	return nil
 }
 
 type modelsDevReasoningOption struct {
@@ -205,13 +245,15 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		if !upstreamModelListEndpointUnsupported(err) || len(configuredModels) == 0 {
 			return nil, err
 		}
-		models = configuredModels
+		// The mapping targets are capability lookup keys, not live model IDs.
+		// Keep the public catalog empty when the upstream cannot list models.
+		models = make([]string, 0)
 		body = nil
 		slog.Info("upstream model list endpoint unavailable; using configured models for capability sync",
 			"account_id", upstreamModelSyncAccountID(account),
 			"platform", upstreamModelSyncPlatform(account),
 			"status_code", upstreamModelSyncStatusCode(err),
-			"model_count", len(models),
+			"model_count", len(configuredModels),
 		)
 	}
 	catalog := &UpstreamModelCatalog{Models: models, Metadata: make(map[string]UpstreamModelMetadata)}
@@ -222,10 +264,18 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		}
 	}
 
+	// A mapped target may be intentionally absent from the live model list while
+	// still being exposed through a public alias. Include concrete mapping targets
+	// in capability enrichment without changing the model IDs returned to admins.
+	enrichIDs := dedupeAndSortModelIDs(append(
+		append([]string(nil), models...),
+		configuredUpstreamModelsForCapabilitySync(account)...,
+	))
+	capabilityIDs := capabilitySyncModelIDs(account, enrichIDs)
+
 	source := "upstream"
-	metadataIncomplete := upstreamCatalogNeedsRegistry(models, catalog.Metadata)
-	if metadataIncomplete {
-		if registryMetadata, registryErr := s.fetchModelsDevMetadata(ctx, account, models); registryErr == nil {
+	if upstreamCatalogNeedsRegistry(capabilityIDs, catalog.Metadata) {
+		if registryMetadata, registryErr := s.fetchModelsDevMetadata(ctx, account, capabilityIDs); registryErr == nil {
 			for modelID, fallback := range registryMetadata {
 				current := catalog.Metadata[modelID]
 				merged, changed := mergeUpstreamModelMetadata(current, fallback)
@@ -243,25 +293,34 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		}
 	}
 
-	if upstreamCatalogNeedsRegistry(models, catalog.Metadata) {
+	freshComplete := completeUpstreamModelMetadataSubset(capabilityIDs, catalog.Metadata)
+	completeMetadata, snapshotChanged := reconcileCompleteUpstreamModelMetadata(
+		account,
+		capabilityIDs,
+		catalog.Metadata,
+		freshComplete,
+	)
+	if account != nil && account.ID > 0 && s.accountRepo != nil && (len(freshComplete) > 0 || snapshotChanged) {
+		if completeMetadata == nil {
+			completeMetadata = map[string]UpstreamModelMetadata{}
+		}
+		snapshot := UpstreamModelMetadataSnapshot{
+			Source:   source,
+			SyncedAt: time.Now().UTC().Format(time.RFC3339),
+			Models:   completeMetadata,
+		}
+		if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
+			return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
+		}
+		account.SetUpstreamModelMetadataSnapshot(snapshot)
+	}
+
+	if upstreamCatalogNeedsRegistry(capabilityIDs, catalog.Metadata) {
 		catalog.Warnings = append(catalog.Warnings, UpstreamModelSyncWarning{
 			Code:    UpstreamModelMetadataIncompleteCode,
 			Message: "Model IDs were synced, but capability metadata is incomplete.",
 		})
-		return catalog, nil
 	}
-	if len(catalog.Metadata) == 0 || account == nil || account.ID <= 0 || s.accountRepo == nil {
-		return catalog, nil
-	}
-	snapshot := UpstreamModelMetadataSnapshot{
-		Source:   source,
-		SyncedAt: time.Now().UTC().Format(time.RFC3339),
-		Models:   catalog.Metadata,
-	}
-	if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
-		return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
-	}
-	account.SetUpstreamModelMetadataSnapshot(snapshot)
 	return catalog, nil
 }
 
@@ -293,6 +352,27 @@ func configuredUpstreamModelsForCapabilitySync(account *Account) []string {
 	return dedupeAndSortModelIDs(models)
 }
 
+func capabilitySyncModelIDs(account *Account, modelIDs []string) []string {
+	officialOpenAI := account != nil && account.Platform == PlatformOpenAI && isOfficialOpenAIModelRegistryHost(upstreamModelRegistryBaseURL(account))
+	filtered := make([]string, 0, len(modelIDs))
+	for _, modelID := range modelIDs {
+		modelID = strings.TrimSpace(modelID)
+		if modelID == "" || isCodexDedicatedMediaModel(modelID) {
+			continue
+		}
+		if officialOpenAI && !isOfficialOpenAICodexCatalogModel(modelID) {
+			continue
+		}
+		filtered = append(filtered, modelID)
+	}
+	return dedupeAndSortModelIDs(filtered)
+}
+
+func isOfficialOpenAIModelRegistryHost(raw string) bool {
+	host := modelRegistryHostname(raw)
+	return host == "api.openai.com" || host == "chatgpt.com"
+}
+
 func upstreamModelSyncAccountID(account *Account) int64 {
 	if account == nil {
 		return 0
@@ -311,13 +391,7 @@ func upstreamCatalogNeedsRegistry(models []string, metadata map[string]UpstreamM
 	for _, modelID := range models {
 		modelID = strings.TrimSpace(modelID)
 		model, ok := metadata[modelID]
-		if !ok || !upstreamModelMetadataIsUseful(model) {
-			return true
-		}
-		if model.Reasoning == nil || len(model.InputModalities) == 0 || model.ContextWindow <= 0 {
-			return true
-		}
-		if *model.Reasoning && len(model.SupportedReasoningLevels) == 0 {
+		if !ok || !upstreamModelMetadataIsComplete(model) {
 			return true
 		}
 	}
@@ -331,7 +405,181 @@ func upstreamModelMetadataIsUseful(metadata UpstreamModelMetadata) bool {
 		len(metadata.SupportedReasoningLevels) > 0 ||
 		len(metadata.InputModalities) > 0 ||
 		metadata.ContextWindow > 0 ||
-		metadata.MaxOutputTokens > 0
+		metadata.MaxOutputTokens > 0 ||
+		metadata.reasoningObserved ||
+		metadata.defaultReasoningLevelObserved ||
+		metadata.supportedReasoningLevelsObserved ||
+		metadata.inputModalitiesObserved ||
+		metadata.contextWindowObserved ||
+		metadata.maxOutputTokensObserved
+}
+
+func upstreamModelMetadataIsComplete(metadata UpstreamModelMetadata) bool {
+	if metadata.Reasoning == nil {
+		return false
+	}
+	if len(normalizeCodexInputModalities(metadata.InputModalities)) == 0 {
+		return false
+	}
+	if metadata.ContextWindow <= 0 {
+		return false
+	}
+	if *metadata.Reasoning && len(normalizeReasoningLevels(metadata.SupportedReasoningLevels)) == 0 {
+		return false
+	}
+	return true
+}
+
+func completeUpstreamModelMetadataSubset(
+	modelIDs []string,
+	metadata map[string]UpstreamModelMetadata,
+) map[string]UpstreamModelMetadata {
+	if len(metadata) == 0 {
+		return nil
+	}
+	complete := make(map[string]UpstreamModelMetadata)
+	for _, modelID := range modelIDs {
+		modelID = strings.TrimSpace(modelID)
+		entry, ok := metadata[modelID]
+		if modelID == "" || !ok || !upstreamModelMetadataIsComplete(entry) {
+			continue
+		}
+		if strings.TrimSpace(entry.ID) == "" {
+			entry.ID = modelID
+		}
+		entry.DefaultReasoningLevel = normalizeReasoningLevel(entry.DefaultReasoningLevel)
+		entry.SupportedReasoningLevels = normalizeReasoningLevels(entry.SupportedReasoningLevels)
+		entry.InputModalities = normalizeCodexInputModalities(entry.InputModalities)
+		complete[modelID] = entry
+	}
+	if len(complete) == 0 {
+		return nil
+	}
+	return complete
+}
+
+func reconcileCompleteUpstreamModelMetadata(
+	account *Account,
+	modelIDs []string,
+	observed map[string]UpstreamModelMetadata,
+	current map[string]UpstreamModelMetadata,
+) (map[string]UpstreamModelMetadata, bool) {
+	previous := account.GetUpstreamModelMetadataSnapshot()
+	if previous == nil {
+		return current, len(current) > 0
+	}
+	for _, modelID := range modelIDs {
+		modelID = strings.TrimSpace(modelID)
+		if modelID == "" {
+			continue
+		}
+		if _, ok := current[modelID]; ok {
+			continue
+		}
+		entry, ok := previous.Models[modelID]
+		if !ok || !upstreamModelMetadataIsComplete(entry) {
+			continue
+		}
+		if fresh, observedOK := observed[modelID]; observedOK && upstreamModelMetadataConflicts(fresh, entry) {
+			continue
+		}
+		if strings.TrimSpace(entry.ID) == "" {
+			entry.ID = modelID
+		}
+		entry.DefaultReasoningLevel = normalizeReasoningLevel(entry.DefaultReasoningLevel)
+		entry.SupportedReasoningLevels = normalizeReasoningLevels(entry.SupportedReasoningLevels)
+		entry.InputModalities = normalizeCodexInputModalities(entry.InputModalities)
+		if current == nil {
+			current = make(map[string]UpstreamModelMetadata)
+		}
+		current[modelID] = entry
+	}
+	if len(current) == 0 {
+		current = nil
+	}
+	return current, !sameUpstreamModelMetadataMap(previous.Models, current)
+}
+
+func upstreamModelMetadataConflicts(observed, previous UpstreamModelMetadata) bool {
+	if observed.reasoningObserved || observed.Reasoning != nil {
+		if observed.Reasoning == nil || previous.Reasoning == nil || *observed.Reasoning != *previous.Reasoning {
+			return true
+		}
+	}
+	if observed.defaultReasoningLevelObserved || strings.TrimSpace(observed.DefaultReasoningLevel) != "" {
+		observedDefault := normalizeReasoningLevel(observed.DefaultReasoningLevel)
+		previousDefault := normalizeReasoningLevel(previous.DefaultReasoningLevel)
+		if observedDefault != previousDefault {
+			return true
+		}
+	}
+	if observed.supportedReasoningLevelsObserved || len(observed.SupportedReasoningLevels) > 0 {
+		observedLevels := normalizeReasoningLevels(observed.SupportedReasoningLevels)
+		previousLevels := normalizeReasoningLevels(previous.SupportedReasoningLevels)
+		if !sameStringSet(observedLevels, previousLevels) {
+			return true
+		}
+	}
+	if observed.inputModalitiesObserved || len(observed.InputModalities) > 0 {
+		observedModalities := normalizeCodexInputModalities(observed.InputModalities)
+		previousModalities := normalizeCodexInputModalities(previous.InputModalities)
+		if !sameStringSet(observedModalities, previousModalities) {
+			return true
+		}
+	}
+	if (observed.contextWindowObserved || observed.ContextWindow != 0) && observed.ContextWindow != previous.ContextWindow {
+		return true
+	}
+	if (observed.maxOutputTokensObserved || observed.MaxOutputTokens != 0) && observed.MaxOutputTokens != previous.MaxOutputTokens {
+		return true
+	}
+	return false
+}
+
+func sameUpstreamModelMetadataMap(left, right map[string]UpstreamModelMetadata) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for modelID, leftEntry := range left {
+		rightEntry, ok := right[modelID]
+		if !ok || !sameUpstreamModelMetadata(leftEntry, rightEntry) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameUpstreamModelMetadata(left, right UpstreamModelMetadata) bool {
+	if strings.TrimSpace(left.ID) != strings.TrimSpace(right.ID) ||
+		strings.TrimSpace(left.DisplayName) != strings.TrimSpace(right.DisplayName) ||
+		strings.TrimSpace(left.Description) != strings.TrimSpace(right.Description) ||
+		normalizeReasoningLevel(left.DefaultReasoningLevel) != normalizeReasoningLevel(right.DefaultReasoningLevel) ||
+		left.ContextWindow != right.ContextWindow ||
+		left.MaxOutputTokens != right.MaxOutputTokens ||
+		!sameStringSet(normalizeReasoningLevels(left.SupportedReasoningLevels), normalizeReasoningLevels(right.SupportedReasoningLevels)) ||
+		!sameStringSet(normalizeCodexInputModalities(left.InputModalities), normalizeCodexInputModalities(right.InputModalities)) {
+		return false
+	}
+	if left.Reasoning == nil || right.Reasoning == nil {
+		return left.Reasoning == nil && right.Reasoning == nil
+	}
+	return *left.Reasoning == *right.Reasoning
+}
+
+func sameStringSet(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	values := make(map[string]struct{}, len(left))
+	for _, value := range left {
+		values[value] = struct{}{}
+	}
+	for _, value := range right {
+		if _, ok := values[value]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func mergeUpstreamModelMetadata(primary, fallback UpstreamModelMetadata) (UpstreamModelMetadata, bool) {
@@ -349,29 +597,42 @@ func mergeUpstreamModelMetadata(primary, fallback UpstreamModelMetadata) (Upstre
 		merged.Description = strings.TrimSpace(fallback.Description)
 		changed = true
 	}
-	if merged.Reasoning == nil && fallback.Reasoning != nil {
-		reasoning := *fallback.Reasoning
-		merged.Reasoning = &reasoning
+	if !merged.reasoningObserved && merged.Reasoning == nil && (fallback.reasoningObserved || fallback.Reasoning != nil) {
+		if fallback.Reasoning != nil {
+			reasoning := *fallback.Reasoning
+			merged.Reasoning = &reasoning
+		}
+		merged.reasoningObserved = true
 		changed = true
 	}
-	if strings.TrimSpace(merged.DefaultReasoningLevel) == "" && strings.TrimSpace(fallback.DefaultReasoningLevel) != "" {
-		merged.DefaultReasoningLevel = strings.TrimSpace(fallback.DefaultReasoningLevel)
+	if !merged.defaultReasoningLevelObserved && strings.TrimSpace(merged.DefaultReasoningLevel) == "" &&
+		(fallback.defaultReasoningLevelObserved || strings.TrimSpace(fallback.DefaultReasoningLevel) != "") {
+		merged.DefaultReasoningLevel = normalizeReasoningLevel(fallback.DefaultReasoningLevel)
+		merged.defaultReasoningLevelObserved = true
 		changed = true
 	}
-	if len(merged.SupportedReasoningLevels) == 0 && len(fallback.SupportedReasoningLevels) > 0 {
+	if !merged.supportedReasoningLevelsObserved && len(merged.SupportedReasoningLevels) == 0 &&
+		(fallback.supportedReasoningLevelsObserved || len(fallback.SupportedReasoningLevels) > 0) {
 		merged.SupportedReasoningLevels = append([]string(nil), fallback.SupportedReasoningLevels...)
+		merged.supportedReasoningLevelsObserved = true
 		changed = true
 	}
-	if len(merged.InputModalities) == 0 && len(fallback.InputModalities) > 0 {
+	if !merged.inputModalitiesObserved && len(merged.InputModalities) == 0 &&
+		(fallback.inputModalitiesObserved || len(fallback.InputModalities) > 0) {
 		merged.InputModalities = append([]string(nil), fallback.InputModalities...)
+		merged.inputModalitiesObserved = true
 		changed = true
 	}
-	if merged.ContextWindow <= 0 && fallback.ContextWindow > 0 {
+	if !merged.contextWindowObserved && merged.ContextWindow <= 0 &&
+		(fallback.contextWindowObserved || fallback.ContextWindow != 0) {
 		merged.ContextWindow = fallback.ContextWindow
+		merged.contextWindowObserved = true
 		changed = true
 	}
-	if merged.MaxOutputTokens <= 0 && fallback.MaxOutputTokens > 0 {
+	if !merged.maxOutputTokensObserved && merged.MaxOutputTokens <= 0 &&
+		(fallback.maxOutputTokensObserved || fallback.MaxOutputTokens != 0) {
 		merged.MaxOutputTokens = fallback.MaxOutputTokens
+		merged.maxOutputTokensObserved = true
 		changed = true
 	}
 	return merged, changed
@@ -471,17 +732,21 @@ func upstreamMetadataFromModelsDevModel(modelID string, model modelsDevModel) Up
 		reasoning = &inferred
 	}
 	metadata := UpstreamModelMetadata{
-		ID:                       strings.TrimSpace(modelID),
-		DisplayName:              strings.TrimSpace(model.Name),
-		Description:              strings.TrimSpace(model.Description),
-		Reasoning:                reasoning,
-		SupportedReasoningLevels: levels,
-		InputModalities:          normalizeCodexInputModalities(model.Modalities.Input),
-		ContextWindow:            model.Limit.Context,
-		MaxOutputTokens:          model.Limit.Output,
-	}
-	if len(levels) > 0 {
-		metadata.DefaultReasoningLevel = levels[0]
+		ID:                               strings.TrimSpace(modelID),
+		DisplayName:                      strings.TrimSpace(model.Name),
+		Description:                      strings.TrimSpace(model.Description),
+		Reasoning:                        reasoning,
+		DefaultReasoningLevel:            normalizeReasoningLevel(model.DefaultReasoningLevel),
+		SupportedReasoningLevels:         levels,
+		InputModalities:                  normalizeCodexInputModalities(model.Modalities.Input),
+		ContextWindow:                    model.Limit.Context,
+		MaxOutputTokens:                  model.Limit.Output,
+		reasoningObserved:                model.reasoningObserved || model.Reasoning != nil || model.reasoningOptionsObserved || model.ReasoningOptions != nil,
+		defaultReasoningLevelObserved:    model.defaultReasoningLevelObserved || strings.TrimSpace(model.DefaultReasoningLevel) != "",
+		supportedReasoningLevelsObserved: model.reasoningOptionsObserved || model.ReasoningOptions != nil,
+		inputModalitiesObserved:          model.inputModalitiesObserved || model.Modalities.Input != nil,
+		contextWindowObserved:            model.contextWindowObserved || model.Limit.Context != 0,
+		maxOutputTokensObserved:          model.maxOutputTokensObserved || model.Limit.Output != 0,
 	}
 	if strings.TrimSpace(model.ID) != "" {
 		metadata.ID = strings.TrimSpace(model.ID)
@@ -529,6 +794,13 @@ func upstreamModelRegistryBaseURL(account *Account) string {
 }
 
 func matchModelsDevProvider(registry map[string]modelsDevProvider, accountBaseURL string) (modelsDevProvider, bool) {
+	if provider, ok := matchModelsDevProviderByAPIURL(registry, accountBaseURL); ok {
+		return provider, true
+	}
+	return matchModelsDevProviderByKnownHost(registry, accountBaseURL)
+}
+
+func matchModelsDevProviderByAPIURL(registry map[string]modelsDevProvider, accountBaseURL string) (modelsDevProvider, bool) {
 	accountBaseURL = normalizeModelRegistryBaseURL(accountBaseURL)
 	if accountBaseURL == "" {
 		return modelsDevProvider{}, false
@@ -551,6 +823,42 @@ func matchModelsDevProvider(registry map[string]modelsDevProvider, accountBaseUR
 		}
 	}
 	return best, bestScore >= 0
+}
+
+func matchModelsDevProviderByKnownHost(registry map[string]modelsDevProvider, accountBaseURL string) (modelsDevProvider, bool) {
+	host := modelRegistryHostname(accountBaseURL)
+	if host != "api.openai.com" && host != "chatgpt.com" {
+		return modelsDevProvider{}, false
+	}
+	provider, ok := registry["openai"]
+	if !ok {
+		for _, candidate := range registry {
+			if strings.EqualFold(strings.TrimSpace(candidate.ID), "openai") {
+				provider = candidate
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok || len(provider.Models) == 0 {
+		return modelsDevProvider{}, false
+	}
+	if strings.TrimSpace(provider.ID) == "" {
+		provider.ID = "openai"
+	}
+	return provider, true
+}
+
+func modelRegistryHostname(raw string) string {
+	normalized := normalizeModelRegistryBaseURL(raw)
+	if normalized == "" {
+		return ""
+	}
+	parsed, err := url.Parse(normalized)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(parsed.Hostname()))
 }
 
 func normalizeModelRegistryBaseURL(raw string) string {
@@ -1128,6 +1436,7 @@ func extractUpstreamModelCatalog(body []byte, grok bool) ([]string, map[string]U
 		}
 		models = append(models, modelID)
 		entry := upstreamMetadataFromCapabilityEntry(modelID, capability)
+		markUpstreamModelMetadataObservations(&entry, raw)
 		if upstreamModelMetadataIsUseful(entry) {
 			metadata[modelID] = entry
 		}
@@ -1179,9 +1488,6 @@ func upstreamMetadataFromCapabilityEntry(modelID string, entry upstreamModelCapa
 		maxOutputTokens = entry.Limit.Output
 	}
 	defaultReasoningLevel := normalizeReasoningLevel(entry.DefaultReasoningLevel)
-	if defaultReasoningLevel == "" && len(levels) > 0 {
-		defaultReasoningLevel = levels[0]
-	}
 	displayName := strings.TrimSpace(entry.DisplayName)
 	if displayName == "" && strings.TrimSpace(entry.Name) != "" && strings.TrimSpace(entry.Name) != modelID {
 		displayName = strings.TrimSpace(entry.Name)
@@ -1197,6 +1503,52 @@ func upstreamMetadataFromCapabilityEntry(modelID string, entry upstreamModelCapa
 		ContextWindow:            contextWindow,
 		MaxOutputTokens:          maxOutputTokens,
 	}
+}
+
+func markUpstreamModelMetadataObservations(metadata *UpstreamModelMetadata, raw json.RawMessage) {
+	if metadata == nil {
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return
+	}
+	_, metadata.reasoningObserved = fields["reasoning"]
+	_, metadata.defaultReasoningLevelObserved = fields["default_reasoning_level"]
+	_, supportedLevelsObserved := fields["supported_reasoning_levels"]
+	_, reasoningOptionsObserved := fields["reasoning_options"]
+	metadata.supportedReasoningLevelsObserved = supportedLevelsObserved || reasoningOptionsObserved
+	_, metadata.inputModalitiesObserved = fields["input_modalities"]
+	if nested, ok := fields["modalities"]; ok && jsonObjectHasField(nested, "input") {
+		metadata.inputModalitiesObserved = true
+	}
+	_, metadata.contextWindowObserved = fields["context_window"]
+	if _, ok := fields["max_context_window"]; ok {
+		metadata.contextWindowObserved = true
+	}
+	if nested, ok := fields["limit"]; ok && jsonObjectHasField(nested, "context") {
+		metadata.contextWindowObserved = true
+	}
+	_, metadata.maxOutputTokensObserved = fields["max_output_tokens"]
+	if nested, ok := fields["limit"]; ok && jsonObjectHasField(nested, "output") {
+		metadata.maxOutputTokensObserved = true
+	}
+	if metadata.supportedReasoningLevelsObserved && len(metadata.SupportedReasoningLevels) > 0 {
+		if metadata.Reasoning == nil {
+			inferred := len(metadata.SupportedReasoningLevels) != 1 || metadata.SupportedReasoningLevels[0] != "none"
+			metadata.Reasoning = &inferred
+		}
+		metadata.reasoningObserved = true
+	}
+}
+
+func jsonObjectHasField(raw json.RawMessage, field string) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	_, ok := fields[field]
+	return ok
 }
 
 func reasoningLevelsFromRawEntries(entries []json.RawMessage) []string {
@@ -1232,6 +1584,20 @@ func normalizeReasoningLevels(levels []string) []string {
 		normalized = append(normalized, level)
 	}
 	return normalized
+}
+
+func defaultReasoningLevelFromSupported(levels []string) string {
+	normalized := normalizeReasoningLevels(levels)
+	// Registry ordering describes a supported set, not a default. Use a stable
+	// policy so equivalent registries cannot change client behavior by reordering.
+	for _, preferred := range []string{"low", "medium", "high", "xhigh", "max", "ultra", "minimal", "none"} {
+		for _, level := range normalized {
+			if level == preferred {
+				return preferred
+			}
+		}
+	}
+	return ""
 }
 
 func normalizeReasoningLevel(level string) string {

@@ -229,6 +229,130 @@ func TestFetchUpstreamSupportedModelsParsesOpenAIOAuthManifest(t *testing.T) {
 	require.Equal(t, "Bearer openai-oauth-token", upstream.lastReq.Header.Get("Authorization"))
 }
 
+func TestMatchModelsDevProviderFallsBackToOfficialOpenAIHost(t *testing.T) {
+	t.Parallel()
+
+	registry := map[string]modelsDevProvider{
+		"openai": {
+			ID: "openai",
+			Models: map[string]modelsDevModel{
+				"gpt-6-luna": {ID: "gpt-6-luna", Name: "GPT-6 Luna"},
+			},
+		},
+		"compatible": {
+			ID:  "compatible",
+			API: "https://compatible.example/v1",
+			Models: map[string]modelsDevModel{
+				"gpt-6-luna": {ID: "gpt-6-luna", Name: "Compatible Luna"},
+			},
+		},
+	}
+
+	for _, baseURL := range []string{
+		"https://api.openai.com",
+		"https://api.openai.com/v1",
+		"https://chatgpt.com/backend-api/codex",
+	} {
+		provider, ok := matchModelsDevProvider(registry, baseURL)
+		require.True(t, ok, baseURL)
+		require.Equal(t, "openai", provider.ID, baseURL)
+		require.Contains(t, provider.Models, "gpt-6-luna", baseURL)
+	}
+
+	provider, ok := matchModelsDevProvider(registry, "https://compatible.example/v1")
+	require.True(t, ok)
+	require.Equal(t, "compatible", provider.ID)
+
+	for _, baseURL := range []string{
+		"https://unrelated.example/v1",
+		"https://api.openai.com.evil.example/v1",
+		"https://chatgpt.com.evil.example/backend-api/codex",
+	} {
+		_, ok = matchModelsDevProvider(registry, baseURL)
+		require.False(t, ok, "custom hosts must not inherit official OpenAI metadata: %s", baseURL)
+	}
+}
+
+func TestSyncUpstreamModelCatalogEnrichesMappedGPT6TargetForOpenAIOAuth(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"models":[
+				{
+					"slug":"gpt-5.6-sol",
+					"reasoning":true,
+					"default_reasoning_level":"low",
+					"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],
+					"input_modalities":["text","image"],
+					"context_window":1050000
+				},
+				{"slug":"gpt-image-2"}
+			]}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"openai": {
+					"id": "openai",
+					"models": {
+						"gpt-6-luna": {
+							"id": "gpt-6-luna",
+							"name": "GPT-6 Luna",
+							"description": "OpenAI efficient reasoning model",
+							"reasoning": true,
+							"reasoning_options": [{"type":"effort","values":["none","low","medium","high","xhigh","max"]}],
+							"modalities": {"input":["text","image","pdf"],"output":["text"]},
+							"limit": {"context":1050000,"output":128000}
+						},
+						"gpt-image-2": {
+							"id": "gpt-image-2",
+							"reasoning": false,
+							"modalities": {"input":["text","image"],"output":["image"]},
+							"limit": {"context":0,"output":0}
+						}
+					}
+				}
+			}`)),
+		},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID:       114,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Credentials: map[string]any{
+			"access_token": "openai-oauth-token",
+			"model_mapping": map[string]any{
+				"gpt-5.4-mini": "gpt-6-luna",
+				"gpt-image-2":  "gpt-image-2",
+			},
+		},
+	}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-5.6-sol", "gpt-image-2"}, catalog.Models)
+	require.Empty(t, catalog.Warnings, "media-only models must not block Codex capability persistence")
+	require.Len(t, upstream.requests, 2)
+	require.Equal(t, modelsDevRegistryURL, upstream.requests[1].URL.String())
+
+	metadata := catalog.Metadata["gpt-6-luna"]
+	require.Equal(t, "GPT-6 Luna", metadata.DisplayName)
+	require.Empty(t, metadata.DefaultReasoningLevel, "models.dev does not declare an upstream default")
+	require.Equal(t, []string{"none", "low", "medium", "high", "xhigh", "max"}, metadata.SupportedReasoningLevels)
+	require.Equal(t, []string{"text", "image"}, metadata.InputModalities)
+	require.Equal(t, int64(1_050_000), metadata.ContextWindow)
+
+	snapshot := account.GetUpstreamModelMetadataSnapshot()
+	require.NotNil(t, snapshot)
+	require.Contains(t, snapshot.Models, "gpt-6-luna")
+	require.Contains(t, snapshot.Models, "gpt-5.6-sol")
+	require.NotContains(t, snapshot.Models, "gpt-image-2")
+}
+
 func TestExtractGrokUpstreamModelIDs(t *testing.T) {
 	t.Parallel()
 
@@ -496,11 +620,11 @@ func TestSyncUpstreamModelCatalogEnrichesOpenCodeIDOnlyListAndPersistsSnapshot(t
 	var snapshot UpstreamModelMetadataSnapshot
 	require.NoError(t, json.Unmarshal(encoded, &snapshot))
 	require.Equal(t, "models.dev", snapshot.Source)
-	require.Equal(t, metadata, snapshot.Models["x-preview-f-free"])
+	require.True(t, sameUpstreamModelMetadata(metadata, snapshot.Models["x-preview-f-free"]))
 }
 
 // Scenario: 不提供 /models 的兼容上游使用管理员已配置模型继续同步能力。
-func TestSyncUpstreamModelCatalogUsesConfiguredModelsWhenListEndpointUnsupported(t *testing.T) {
+func TestSyncUpstreamModelCatalogUsesConfiguredTargetsForCapabilitiesWhenListEndpointUnsupported(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{
 			StatusCode: http.StatusNotFound,
@@ -547,7 +671,7 @@ func TestSyncUpstreamModelCatalogUsesConfiguredModelsWhenListEndpointUnsupported
 
 	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
 	require.NoError(t, err)
-	require.Equal(t, []string{"glm-5.3"}, catalog.Models)
+	require.Empty(t, catalog.Models, "mapping targets are not live public model IDs")
 	require.Empty(t, catalog.Warnings)
 	require.Len(t, upstream.requests, 2)
 	require.Equal(t, "https://provider.example/v1/models", upstream.requests[0].URL.String())
@@ -742,8 +866,8 @@ func TestSyncUpstreamModelCatalogClassifiesSnapshotPersistenceFailureAsInternal(
 	require.Equal(t, UpstreamModelSyncErrorInternal, syncErr.Kind)
 }
 
-// Scenario: 元数据源失败时保留已有快照。
-func TestSyncUpstreamModelCatalogDoesNotOverwriteSnapshotWhenRegistryFails(t *testing.T) {
+// Scenario: 元数据源失败时清理不完整旧快照，避免继续发布伪能力。
+func TestSyncUpstreamModelCatalogClearsIncompleteSnapshotWhenRegistryFails(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"x-preview-f-free"}]}`))},
 		{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"unavailable"}`))},
@@ -751,13 +875,14 @@ func TestSyncUpstreamModelCatalogDoesNotOverwriteSnapshotWhenRegistryFails(t *te
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
 
-	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), &Account{
+	account := &Account{
 		ID: 93, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Credentials: map[string]any{"api_key": "key", "base_url": "https://opencode.ai/zen/v1"},
 		Extra: map[string]any{UpstreamModelMetadataExtraKey: map[string]any{
 			"source": "models.dev", "models": map[string]any{"x-preview-f-free": map[string]any{"reasoning": true}},
 		}},
-	})
+	}
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, []string{"x-preview-f-free"}, catalog.Models)
 	require.Empty(t, catalog.Metadata)
@@ -765,10 +890,11 @@ func TestSyncUpstreamModelCatalogDoesNotOverwriteSnapshotWhenRegistryFails(t *te
 		Code:    UpstreamModelMetadataIncompleteCode,
 		Message: "Model IDs were synced, but capability metadata is incomplete.",
 	}}, catalog.Warnings)
-	require.Nil(t, repo.updates, "a failed metadata enrichment must not erase a previously saved snapshot")
+	require.NotNil(t, repo.updates)
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
 }
 
-func TestSyncUpstreamModelCatalogDoesNotPersistPartialMetadataWhenRegistryFails(t *testing.T) {
+func TestSyncUpstreamModelCatalogClearsPartialSnapshotWhenRegistryFails(t *testing.T) {
 	upstream := &httpUpstreamRecorder{responses: []*http.Response{
 		{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"models":[{
 			"id":"partially-described-model",
@@ -779,7 +905,7 @@ func TestSyncUpstreamModelCatalogDoesNotPersistPartialMetadataWhenRegistryFails(
 	repo := &upstreamModelMetadataRepoStub{}
 	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
 
-	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), &Account{
+	account := &Account{
 		ID: 96, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 		Credentials: map[string]any{"api_key": "key", "base_url": "https://provider.example/v1"},
 		Extra: map[string]any{UpstreamModelMetadataExtraKey: map[string]any{
@@ -787,12 +913,278 @@ func TestSyncUpstreamModelCatalogDoesNotPersistPartialMetadataWhenRegistryFails(
 				"reasoning": true, "supported_reasoning_levels": []any{"low", "high"},
 			}},
 		}},
-	})
+	}
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
 	require.NoError(t, err)
 	require.Equal(t, []string{"partially-described-model"}, catalog.Models)
 	require.Equal(t, "Partial Model", catalog.Metadata["partially-described-model"].DisplayName)
 	require.Equal(t, UpstreamModelMetadataIncompleteCode, catalog.Warnings[0].Code)
-	require.Nil(t, repo.updates, "partial metadata must not replace a more complete persisted snapshot")
+	require.NotNil(t, repo.updates)
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestSyncUpstreamModelCatalogRetainsCompleteSnapshotWhenRegistryFails(t *testing.T) {
+	reasoning := true
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"retained-model"}]}`))},
+		{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"unavailable"}`))},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID: 118, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "key", "base_url": "https://provider.example/v1"},
+	}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"retained-model": {
+			ID:                       "retained-model",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"low", "high"},
+			InputModalities:          []string{"text"},
+			ContextWindow:            128_000,
+		},
+	}})
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamModelMetadataIncompleteCode, catalog.Warnings[0].Code)
+	require.Nil(t, repo.updates, "unchanged complete metadata should remain durable without a rewrite")
+	require.Contains(t, account.GetUpstreamModelMetadataSnapshot().Models, "retained-model")
+}
+
+func TestSyncUpstreamModelCatalogPersistsFreshCompleteModelsAndRetainsRelevantSnapshotEntries(t *testing.T) {
+	reasoning := true
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"models":[
+				{
+					"id":"fresh-model",
+					"reasoning":true,
+					"supported_reasoning_levels":[{"effort":"low"},{"effort":"high"}],
+					"input_modalities":["text"],
+					"context_window":256000
+				},
+				{"id":"retained-model","display_name":"Temporarily incomplete"},
+				{"id":"conflicting-model","reasoning":false}
+			]}`)),
+		},
+		{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"unavailable"}`))},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID:       115,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "key",
+			"base_url": "https://provider.example/v1",
+		},
+	}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"retained-model": {
+			ID:                       "retained-model",
+			Reasoning:                &reasoning,
+			DefaultReasoningLevel:    "high",
+			SupportedReasoningLevels: []string{"low", "high"},
+			InputModalities:          []string{"text", "image"},
+			ContextWindow:            512_000,
+		},
+		"removed-model": {
+			ID:                       "removed-model",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"high"},
+			InputModalities:          []string{"text"},
+			ContextWindow:            128_000,
+		},
+		"conflicting-model": {
+			ID:                       "conflicting-model",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"high"},
+			InputModalities:          []string{"text"},
+			ContextWindow:            128_000,
+		},
+	}})
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamModelMetadataIncompleteCode, catalog.Warnings[0].Code)
+	require.NotNil(t, repo.updates)
+
+	snapshot := account.GetUpstreamModelMetadataSnapshot()
+	require.NotNil(t, snapshot)
+	require.Contains(t, snapshot.Models, "fresh-model")
+	require.Contains(t, snapshot.Models, "retained-model")
+	require.NotContains(t, snapshot.Models, "removed-model")
+	require.NotContains(t, snapshot.Models, "conflicting-model")
+	require.Equal(t, int64(512_000), snapshot.Models["retained-model"].ContextWindow)
+}
+
+func TestSyncUpstreamModelCatalogClearsSnapshotWhenNoCodexEligibleModelsRemain(t *testing.T) {
+	reasoning := true
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"data":[{"id":"gpt-image-2"},{"id":"text-embedding-3-large"}]}`)),
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID:       116,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "key",
+			"base_url": "https://api.openai.com/v1",
+		},
+	}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"gpt-6-luna": {
+			ID:                       "gpt-6-luna",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"low", "high"},
+			InputModalities:          []string{"text", "image"},
+			ContextWindow:            1_050_000,
+		},
+	}})
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-image-2", "text-embedding-3-large"}, catalog.Models)
+	require.Empty(t, catalog.Warnings)
+	require.NotNil(t, repo.updates)
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestSyncUpstreamModelCatalogClearsConflictingSnapshotWithoutFreshCompleteMetadata(t *testing.T) {
+	reasoning := true
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(`{"models":[{"id":"conflicting-model","reasoning":false}]}`)),
+		},
+		{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"unavailable"}`))},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID:       117,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "key",
+			"base_url": "https://provider.example/v1",
+		},
+	}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"conflicting-model": {
+			ID:                       "conflicting-model",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"high"},
+			InputModalities:          []string{"text"},
+			ContextWindow:            128_000,
+		},
+	}})
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamModelMetadataIncompleteCode, catalog.Warnings[0].Code)
+	require.NotNil(t, repo.updates)
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestSyncUpstreamModelCatalogClearsSnapshotOnExplicitCapabilityContraction(t *testing.T) {
+	tests := []struct {
+		name  string
+		model string
+	}{
+		{
+			name:  "reasoning levels explicitly emptied",
+			model: `{"id":"contracted-model","reasoning":true,"supported_reasoning_levels":[],"input_modalities":["text"],"context_window":128000}`,
+		},
+		{
+			name:  "text input explicitly removed",
+			model: `{"id":"contracted-model","reasoning":true,"supported_reasoning_levels":[{"effort":"low"}],"input_modalities":["audio"],"context_window":128000}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			reasoning := true
+			upstream := &httpUpstreamRecorder{responses: []*http.Response{
+				{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(`{"models":[` + tt.model + `]}`)),
+				},
+				{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"unavailable"}`))},
+			}}
+			repo := &upstreamModelMetadataRepoStub{}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+			account := &Account{
+				ID: 119, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "key", "base_url": "https://provider.example/v1"},
+			}
+			account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+				"contracted-model": {
+					ID:                       "contracted-model",
+					Reasoning:                &reasoning,
+					SupportedReasoningLevels: []string{"low", "high"},
+					InputModalities:          []string{"text"},
+					ContextWindow:            128_000,
+				},
+			}})
+
+			catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, UpstreamModelMetadataIncompleteCode, catalog.Warnings[0].Code)
+			require.NotNil(t, repo.updates)
+			require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
+		})
+	}
+}
+
+func TestSyncUpstreamModelCatalogClassifiesEmptySnapshotPersistenceFailureAsInternal(t *testing.T) {
+	reasoning := true
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"models":[{"id":"conflicting-model","reasoning":false}]}`)),
+		},
+		{StatusCode: http.StatusBadGateway, Body: io.NopCloser(strings.NewReader(`{"error":"unavailable"}`))},
+	}}
+	repo := &upstreamModelMetadataRepoStub{err: errors.New("database unavailable")}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID: 120, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "key", "base_url": "https://provider.example/v1"},
+	}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"conflicting-model": {
+			ID:                       "conflicting-model",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"high"},
+			InputModalities:          []string{"text"},
+			ContextWindow:            128_000,
+		},
+	}})
+
+	_, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.Error(t, err)
+	var syncErr *UpstreamModelSyncError
+	require.ErrorAs(t, err, &syncErr)
+	require.Equal(t, UpstreamModelSyncErrorInternal, syncErr.Kind)
+	require.NotNil(t, account.GetUpstreamModelMetadataSnapshot(), "failed persistence must not mutate the in-memory account")
+}
+
+func TestDefaultReasoningLevelFromSupportedIsOrderIndependent(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "low", defaultReasoningLevelFromSupported([]string{"none", "max", "low", "medium"}))
+	require.Equal(t, "low", defaultReasoningLevelFromSupported([]string{"medium", "low", "none", "max"}))
+	require.Equal(t, "medium", defaultReasoningLevelFromSupported([]string{"none", "high", "medium"}))
+	require.Equal(t, "none", defaultReasoningLevelFromSupported([]string{"none"}))
 }
 
 func TestFetchUpstreamSupportedModelsUsesConfiguredBodyLimit(t *testing.T) {
