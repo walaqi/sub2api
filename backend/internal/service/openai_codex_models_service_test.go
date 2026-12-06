@@ -1873,6 +1873,57 @@ func TestCompleteAPIKeyCodexModelsManifestForClientUsesSyncedMetadataForConverte
 	require.EqualValues(t, 999_000, models[0]["max_context_window"])
 }
 
+func TestCompleteAPIKeyCodexModelsManifestForClientUsesMappedTargetMetadata(t *testing.T) {
+	t.Parallel()
+
+	reasoning := true
+	account := newCodexModelsAPIKeyTestAccount("https://api.openai.com/v1")
+	account.Credentials["model_mapping"] = map[string]any{"astra-alias": "gpt-6.2-astra"}
+	account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+		"gpt-6.2-astra": {
+			ID: "gpt-6.2-astra", DisplayName: "GPT-6.2 Astra", Description: "Registry description",
+			Reasoning:                &reasoning,
+			SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max"},
+			InputModalities:          []string{"text", "image"},
+			ContextWindow:            1_050_000,
+		},
+	}})
+
+	tests := []struct {
+		name     string
+		manifest *CodexModelsManifest
+	}{
+		{
+			name:     "native manifest",
+			manifest: &CodexModelsManifest{Body: []byte(`{"models":[{"slug":"astra-alias"}]}`)},
+		},
+		{
+			name: "converted OpenAI model list",
+			manifest: &CodexModelsManifest{
+				Body:                         []byte(`{"models":[]}`),
+				upstreamSourceBody:           []byte(`{"object":"list","data":[{"id":"astra-alias"}]}`),
+				convertedFromOpenAIModelList: true,
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &OpenAIGatewayService{}
+			require.NoError(t, svc.CompleteAPIKeyCodexModelsManifestForClient(tt.manifest, account))
+			models := decodeCodexManifestModels(t, tt.manifest.Body)
+			require.Len(t, models, 1)
+			require.Equal(t, "astra-alias", models[0]["slug"])
+			require.Equal(t, "astra-alias", models[0]["display_name"])
+			require.Equal(t, configuredCodexCustomDescription, models[0]["description"])
+			require.Equal(t, "low", models[0]["default_reasoning_level"])
+			require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, effortsFromManifestModel(t, models[0]))
+			require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+			require.EqualValues(t, 1_050_000, models[0]["context_window"])
+		})
+	}
+}
+
 func TestCompleteAPIKeyCodexModelsManifestForClientFillsMissingProviderFieldsWithoutOverwritingExplicitMetadata(t *testing.T) {
 	t.Parallel()
 

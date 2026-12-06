@@ -46,6 +46,129 @@ func TestAccountUpdatePreservesConcurrentProbeSnapshot(t *testing.T) {
 	require.NotContains(t, disabled.Extra, service.UpstreamBillingProbeExtraKey)
 }
 
+func TestAccountUpdatePreservesConcurrentModelMetadataForSameSource(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	account := mustCreateAccount(t, tx.Client(), &service.Account{
+		Name:     "model-metadata-update-preserve",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "sk-old",
+			"base_url": "https://API.OPENAI.COM/v1/models/",
+		},
+	})
+
+	stale, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateExtra(ctx, account.ID, map[string]any{
+		service.UpstreamModelMetadataExtraKey: map[string]any{
+			"source": "models.dev",
+			"models": map[string]any{
+				"gpt-6.2-astra": map[string]any{"reasoning": true},
+			},
+		},
+	}))
+
+	stale.Name = "ordinary-edit"
+	stale.Credentials["api_key"] = "sk-new"
+	stale.Credentials["model_mapping"] = map[string]any{"astra": "gpt-6.2-astra"}
+	require.NoError(t, repo.Update(ctx, stale))
+
+	got, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, "ordinary-edit", got.Name)
+	snapshot := got.GetUpstreamModelMetadataSnapshot()
+	require.NotNil(t, snapshot)
+	require.Equal(t, "models.dev", snapshot.Source)
+	require.Contains(t, snapshot.Models, "gpt-6.2-astra")
+
+	got.Credentials["base_url"] = "https://other.example/v1"
+	require.NoError(t, repo.Update(ctx, got))
+	changed, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Nil(t, changed.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestCredentialUpdatePreservesModelMetadataUntilCatalogIdentityChanges(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	account := mustCreateAccount(t, tx.Client(), &service.Account{
+		Name:     "model-metadata-credential-update",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key": "sk-old",
+		},
+		Extra: map[string]any{
+			service.UpstreamModelMetadataExtraKey: service.UpstreamModelMetadataSnapshot{
+				Source: "models.dev",
+				Models: map[string]service.UpstreamModelMetadata{
+					"gpt-6.2-astra": {ID: "gpt-6.2-astra", ContextWindow: 1_050_000},
+				},
+			},
+		},
+	})
+
+	require.NoError(t, repo.UpdateCredentials(ctx, account.ID, map[string]any{
+		"api_key":  "sk-rotated",
+		"base_url": "https://api.openai.com/v1",
+	}))
+	rotated, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.NotNil(t, rotated.GetUpstreamModelMetadataSnapshot())
+
+	require.NoError(t, repo.UpdateCredentials(ctx, account.ID, map[string]any{
+		"api_key":  "sk-rotated",
+		"base_url": "https://other.example/v1",
+	}))
+	changed, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Nil(t, changed.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestBulkCredentialUpdateClearsModelMetadataOnlyForChangedSources(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	newAccount := func(name, baseURL string) *service.Account {
+		return mustCreateAccount(t, tx.Client(), &service.Account{
+			Name:     name,
+			Platform: service.PlatformOpenAI,
+			Type:     service.AccountTypeAPIKey,
+			Credentials: map[string]any{
+				"api_key":  name,
+				"base_url": baseURL,
+			},
+			Extra: map[string]any{
+				service.UpstreamModelMetadataExtraKey: service.UpstreamModelMetadataSnapshot{
+					Source: "models.dev",
+					Models: map[string]service.UpstreamModelMetadata{
+						"gpt-6.2-astra": {ID: "gpt-6.2-astra", ContextWindow: 1_050_000},
+					},
+				},
+			},
+		})
+	}
+	equivalent := newAccount("model-metadata-bulk-equivalent", "https://API.OPENAI.COM/v1/models/")
+	changed := newAccount("model-metadata-bulk-changed", "https://other.example/v1")
+
+	rows, err := repo.BulkUpdate(ctx, []int64{equivalent.ID, changed.ID}, service.AccountBulkUpdate{
+		Credentials: map[string]any{"base_url": "https://api.openai.com/v1"},
+	})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, rows)
+
+	equivalentAfter, err := repo.GetByID(ctx, equivalent.ID)
+	require.NoError(t, err)
+	require.NotNil(t, equivalentAfter.GetUpstreamModelMetadataSnapshot())
+	changedAfter, err := repo.GetByID(ctx, changed.ID)
+	require.NoError(t, err)
+	require.Nil(t, changedAfter.GetUpstreamModelMetadataSnapshot())
+}
+
 func TestAdminAccountEditPreservesRateSynchronizedAfterLoad(t *testing.T) {
 	ctx := context.Background()
 	tx := testEntTx(t)

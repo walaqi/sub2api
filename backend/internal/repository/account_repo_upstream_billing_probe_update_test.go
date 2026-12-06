@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"regexp"
 	"testing"
@@ -16,6 +17,19 @@ import (
 	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 )
+
+func expectAccountModelMetadataSourceLock(
+	mock sqlmock.Sqlmock,
+	id int64,
+	platform string,
+	accountType string,
+	credentials string,
+) {
+	mock.ExpectQuery(`(?s)SELECT id, platform, type, credentials.*FOR NO KEY UPDATE`).
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "type", "credentials"}).
+			AddRow(id, platform, accountType, []byte(credentials)))
+}
 
 func TestLockAndMergeAccountProbeExtraUsesCurrentDatabaseSnapshot(t *testing.T) {
 	tests := []struct {
@@ -81,8 +95,8 @@ func TestLockAndMergeAccountProbeExtraUsesCurrentDatabaseSnapshot(t *testing.T) 
 
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 				WithArgs(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil).
-				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot"}).
-					AddRow(tt.identityUnchanged, false, true, tt.databaseEnabled, nil, tt.databaseSnapshot, nil, nil, nil))
+				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "platform", "type", "credentials", "model_metadata"}).
+					AddRow(tt.identityUnchanged, false, true, tt.databaseEnabled, nil, tt.databaseSnapshot, nil, nil, nil, service.PlatformOpenAI, service.AccountTypeAPIKey, []byte(`{"api_key":"sk-test"}`), nil))
 
 			account := &service.Account{
 				ID:          27,
@@ -99,6 +113,88 @@ func TestLockAndMergeAccountProbeExtraUsesCurrentDatabaseSnapshot(t *testing.T) 
 				require.Equal(t, tt.wantSnapshot, got[service.UpstreamBillingProbeExtraKey])
 			}
 			require.Equal(t, tt.wantEnabled, got[service.UpstreamBillingProbeEnabledExtraKey])
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
+func TestLockAndMergeAccountProbeExtraProtectsUpstreamModelMetadata(t *testing.T) {
+	currentSnapshot := []byte(`{"source":"models.dev","models":{"gpt-6.2-astra":{"reasoning":true}}}`)
+	tests := []struct {
+		name                string
+		storedPlatform      string
+		storedType          string
+		storedCredentials   map[string]any
+		incomingPlatform    string
+		incomingType        string
+		incomingCredentials map[string]any
+		wantSnapshot        bool
+	}{
+		{
+			name:                "mapping-only edit preserves the latest database snapshot",
+			storedPlatform:      service.PlatformOpenAI,
+			storedType:          service.AccountTypeAPIKey,
+			storedCredentials:   map[string]any{"api_key": "old", "base_url": "https://api.openai.com/v1", "model_mapping": map[string]any{"old": "gpt-6.1-sol"}},
+			incomingPlatform:    service.PlatformOpenAI,
+			incomingType:        service.AccountTypeAPIKey,
+			incomingCredentials: map[string]any{"api_key": "new", "base_url": "https://API.OPENAI.COM/v1/models/", "model_mapping": map[string]any{"new": "gpt-6.2-astra"}},
+			wantSnapshot:        true,
+		},
+		{
+			name:                "base URL change clears provider metadata",
+			storedPlatform:      service.PlatformOpenAI,
+			storedType:          service.AccountTypeAPIKey,
+			storedCredentials:   map[string]any{"api_key": "old", "base_url": "https://api.openai.com/v1"},
+			incomingPlatform:    service.PlatformOpenAI,
+			incomingType:        service.AccountTypeAPIKey,
+			incomingCredentials: map[string]any{"api_key": "new", "base_url": "https://other.example/v1"},
+		},
+		{
+			name:                "account type change clears provider metadata",
+			storedPlatform:      service.PlatformOpenAI,
+			storedType:          service.AccountTypeAPIKey,
+			storedCredentials:   map[string]any{"api_key": "old", "base_url": "https://api.openai.com/v1"},
+			incomingPlatform:    service.PlatformOpenAI,
+			incomingType:        service.AccountTypeOAuth,
+			incomingCredentials: map[string]any{"access_token": "oauth"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = db.Close() })
+			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			t.Cleanup(func() { _ = client.Close() })
+
+			incomingJSON, err := json.Marshal(tt.incomingCredentials)
+			require.NoError(t, err)
+			storedJSON, err := json.Marshal(tt.storedCredentials)
+			require.NoError(t, err)
+			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
+				WithArgs(int64(28), tt.incomingPlatform, tt.incomingType, string(incomingJSON), nil).
+				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "platform", "type", "credentials", "model_metadata"}).
+					AddRow(false, false, true, nil, nil, nil, nil, nil, nil, tt.storedPlatform, tt.storedType, storedJSON, currentSnapshot))
+
+			account := &service.Account{
+				ID:          28,
+				Platform:    tt.incomingPlatform,
+				Type:        tt.incomingType,
+				Credentials: tt.incomingCredentials,
+				Extra: map[string]any{
+					service.UpstreamModelMetadataExtraKey: map[string]any{"source": "stale-client-state"},
+				},
+			}
+			got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, nil, nil)
+			require.NoError(t, err)
+			if tt.wantSnapshot {
+				snapshot, ok := got[service.UpstreamModelMetadataExtraKey].(map[string]any)
+				require.True(t, ok)
+				require.Equal(t, "models.dev", snapshot["source"])
+			} else {
+				require.NotContains(t, got, service.UpstreamModelMetadataExtraKey)
+			}
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
@@ -172,8 +268,8 @@ func TestLockAndMergeAccountProbeExtraNeverInfersProbeFromRateSync(t *testing.T)
 
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 				WithArgs(int64(31), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil).
-				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot"}).
-					AddRow(true, false, true, tt.databaseEnabled, tt.databaseRateSync, nil, nil, nil, nil))
+				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "platform", "type", "credentials", "model_metadata"}).
+					AddRow(true, false, true, tt.databaseEnabled, tt.databaseRateSync, nil, nil, nil, nil, service.PlatformOpenAI, service.AccountTypeAPIKey, []byte(`{"api_key":"sk-test"}`), nil))
 
 			account := &service.Account{
 				ID:          31,
@@ -211,8 +307,8 @@ func TestLockAndMergeAccountProbeExtraProtectsOllamaManagedFields(t *testing.T) 
 
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 				WithArgs(int64(29), service.PlatformAnthropic, service.AccountTypeAPIKey, `{"api_key":"key","base_url":"https://ollama.com"}`, nil).
-				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot"}).
-					AddRow(identityUnchanged, identityUnchanged, true, nil, nil, nil, []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`)))
+				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "platform", "type", "credentials", "model_metadata"}).
+					AddRow(identityUnchanged, identityUnchanged, true, nil, nil, nil, []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`), service.PlatformAnthropic, service.AccountTypeAPIKey, []byte(`{"api_key":"key","base_url":"https://ollama.com"}`), nil))
 
 			account := &service.Account{
 				ID: 29, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
@@ -346,8 +442,9 @@ func TestUpdateCredentialsAtomicallyClearsProbeForOpenAIAPIKeyIdentityChange(t *
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
+	expectAccountModelMetadataSourceLock(mock, 27, service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-old"}`)
 	mock.ExpectExec(`(?s)UPDATE accounts.*credentials IS DISTINCT FROM \$1::jsonb.*- 'upstream_billing_probe'`).
-		WithArgs(`{"api_key":"sk-new"}`, int64(27)).
+		WithArgs(`{"api_key":"sk-new"}`, int64(27), false).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
 		WithArgs(service.SchedulerOutboxEventAccountChanged, int64(27), nil, nil, sqlmock.AnyArg()).
@@ -361,6 +458,128 @@ func TestUpdateCredentialsAtomicallyClearsProbeForOpenAIAPIKeyIdentityChange(t *
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestUpdateCredentialsClearsModelMetadataWhenUpstreamCatalogIdentityChanges(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	mock.ExpectBegin()
+	expectAccountModelMetadataSourceLock(mock, 27, service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-old","base_url":"https://api.openai.com/v1"}`)
+	mock.ExpectExec(`(?s)UPDATE accounts.*ARRAY\['upstream_model_metadata'\]::text\[\]`).
+		WithArgs(`{"api_key":"sk-new","base_url":"https://other.example/v1"}`, int64(27), true).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
+		WithArgs(service.SchedulerOutboxEventAccountChanged, int64(27), nil, nil, sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+
+	err = repo.UpdateCredentials(context.Background(), 27, map[string]any{
+		"api_key":  "sk-new",
+		"base_url": "https://other.example/v1",
+	})
+
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUpdateUpstreamModelMetadataSnapshotAcceptsEquivalentSourceIdentity(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	mock.ExpectBegin()
+	expectAccountModelMetadataSourceLock(mock, 27, service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"rotated","base_url":"https://API.OPENAI.COM/v1/models/"}`)
+	mock.ExpectExec(`(?s)UPDATE accounts.*extra = COALESCE\(extra, '\{\}'::jsonb\) \|\| \$1::jsonb`).
+		WithArgs(sqlmock.AnyArg(), int64(27)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+	account := &service.Account{
+		ID:       27,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "original",
+			"base_url": "https://api.openai.com/v1",
+		},
+	}
+
+	err = repo.UpdateUpstreamModelMetadataSnapshot(context.Background(), account, service.UpstreamModelMetadataSnapshot{
+		Source: "models.dev",
+		Models: map[string]service.UpstreamModelMetadata{"gpt-6.2-astra": {ID: "gpt-6.2-astra"}},
+	})
+
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestUpdateUpstreamModelMetadataSnapshotRejectsStaleSource(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	mock.ExpectBegin()
+	expectAccountModelMetadataSourceLock(mock, 27, service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"rotated","base_url":"https://other.example/v1"}`)
+	mock.ExpectRollback()
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+	account := &service.Account{
+		ID:       27,
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeAPIKey,
+		Credentials: map[string]any{
+			"api_key":  "original",
+			"base_url": "https://api.openai.com/v1",
+		},
+	}
+
+	err = repo.UpdateUpstreamModelMetadataSnapshot(context.Background(), account, service.UpstreamModelMetadataSnapshot{
+		Source: "models.dev",
+		Models: map[string]service.UpstreamModelMetadata{"gpt-6.2-astra": {ID: "gpt-6.2-astra"}},
+	})
+
+	require.ErrorIs(t, err, service.ErrUpstreamModelMetadataSourceChanged)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestBulkUpdateClearsModelMetadataOnlyForChangedSources(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`(?s)SELECT id, platform, type, credentials.*FOR NO KEY UPDATE`).
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "type", "credentials"}).
+			AddRow(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, []byte(`{"base_url":"https://API.OPENAI.COM/v1/models/"}`)).
+			AddRow(int64(28), service.PlatformOpenAI, service.AccountTypeAPIKey, []byte(`{"base_url":"https://other.example/v1"}`)))
+	mock.ExpectExec(`(?s)UPDATE accounts SET.*id = ANY\(\$2\).*upstream_model_metadata.*WHERE id = ANY\(\$3\)`).
+		WithArgs(sqlmock.AnyArg(), `{28}`, `{27,28}`).
+		WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+	repo := newAccountRepositoryWithSQL(client, db, nil)
+
+	rows, err := repo.BulkUpdate(context.Background(), []int64{27, 28}, service.AccountBulkUpdate{
+		Credentials: map[string]any{"base_url": "https://api.openai.com/v1"},
+	})
+
+	require.NoError(t, err)
+	require.EqualValues(t, 2, rows)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestUpdateWithAccountBillingSettingsRollsBackWhenOutboxFails(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -371,8 +590,8 @@ func TestUpdateWithAccountBillingSettingsRollsBackWhenOutboxFails(t *testing.T) 
 	mock.ExpectBegin()
 	mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
 		WithArgs(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil).
-		WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot"}).
-			AddRow(true, false, true, []byte(`true`), []byte(`true`), []byte(`{"status":"ok"}`), nil, nil, nil))
+		WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync_enabled", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "platform", "type", "credentials", "model_metadata"}).
+			AddRow(true, false, true, []byte(`true`), []byte(`true`), []byte(`{"status":"ok"}`), nil, nil, nil, service.PlatformOpenAI, service.AccountTypeAPIKey, []byte(`{"api_key":"sk-test"}`), nil))
 	mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*id.*`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" WHERE "id" = \$1`).
@@ -436,8 +655,9 @@ func TestUpdateCredentialsRollsBackWhenOutboxFails(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	mock.ExpectBegin()
+	expectAccountModelMetadataSourceLock(mock, 27, service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-old"}`)
 	mock.ExpectExec(`(?s)UPDATE accounts.*credentials IS DISTINCT FROM \$1::jsonb.*- 'upstream_billing_probe'`).
-		WithArgs(`{"api_key":"sk-new"}`, int64(27)).
+		WithArgs(`{"api_key":"sk-new"}`, int64(27), false).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).WillReturnError(errors.New("outbox failed"))
 	mock.ExpectRollback()

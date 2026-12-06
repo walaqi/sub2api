@@ -16,9 +16,15 @@ import (
 
 type upstreamModelMetadataRepoStub struct {
 	AccountRepository
-	accountID int64
-	updates   map[string]any
-	err       error
+	accountID      int64
+	updates        map[string]any
+	snapshotSource string
+	err            error
+}
+
+type unguardedUpstreamModelMetadataRepoStub struct {
+	AccountRepository
+	updateExtraCalled bool
 }
 
 func headerValuesEqualFold(header http.Header, name string) []string {
@@ -34,6 +40,22 @@ func (r *upstreamModelMetadataRepoStub) UpdateExtra(_ context.Context, id int64,
 	r.accountID = id
 	r.updates = updates
 	return r.err
+}
+
+func (r *upstreamModelMetadataRepoStub) UpdateUpstreamModelMetadataSnapshot(
+	_ context.Context,
+	account *Account,
+	snapshot UpstreamModelMetadataSnapshot,
+) error {
+	r.accountID = account.ID
+	r.updates = map[string]any{UpstreamModelMetadataExtraKey: snapshot}
+	r.snapshotSource = UpstreamModelMetadataSourceIdentity(account)
+	return r.err
+}
+
+func (r *unguardedUpstreamModelMetadataRepoStub) UpdateExtra(_ context.Context, _ int64, _ map[string]any) error {
+	r.updateExtraCalled = true
+	return nil
 }
 
 func upstreamModelSyncTestConfig() *config.Config {
@@ -125,6 +147,44 @@ func TestBuildOpenAIModelsURL(t *testing.T) {
 			require.Equal(t, tt.want, buildOpenAIModelsURL(tt.base))
 		})
 	}
+}
+
+func TestUpstreamModelMetadataSourceIdentityNormalizesEquivalentEndpoints(t *testing.T) {
+	account := func(baseURL string, apiKey string, mapping map[string]any) *Account {
+		credentials := map[string]any{"api_key": apiKey, "model_mapping": mapping}
+		if baseURL != "" {
+			credentials["base_url"] = baseURL
+		}
+		return &Account{
+			Platform:    PlatformOpenAI,
+			Type:        AccountTypeAPIKey,
+			Credentials: credentials,
+		}
+	}
+
+	defaultIdentity := UpstreamModelMetadataSourceIdentity(account("", "old", map[string]any{"old": "gpt-6-sol"}))
+	require.Equal(t, defaultIdentity, UpstreamModelMetadataSourceIdentity(account(
+		"https://API.OPENAI.COM/v1/models/",
+		"rotated",
+		map[string]any{"new": "gpt-6.2-astra"},
+	)))
+	require.Equal(
+		t,
+		UpstreamModelMetadataSourceIdentity(account("https://relay.example/openai", "key", nil)),
+		UpstreamModelMetadataSourceIdentity(account("https://RELAY.EXAMPLE/openai/v1/models/", "key", nil)),
+	)
+	require.NotEqual(
+		t,
+		UpstreamModelMetadataSourceIdentity(account("https://relay.example/openai/v1", "key", nil)),
+		UpstreamModelMetadataSourceIdentity(account("https://relay.example/openai/v2", "key", nil)),
+	)
+}
+
+func TestJSONRawArrayExplicitOrHasValuesRejectsNullAndMalformedValues(t *testing.T) {
+	require.False(t, jsonRawArrayExplicitOrHasValues(json.RawMessage(`null`), false))
+	require.True(t, jsonRawArrayExplicitOrHasValues(json.RawMessage(`[]`), false))
+	require.False(t, jsonRawArrayExplicitOrHasValues(json.RawMessage(`[null]`), false))
+	require.True(t, jsonRawArrayExplicitOrHasValues(json.RawMessage(`["low"]`), true))
 }
 
 func TestBuildGeminiModelsURL(t *testing.T) {
@@ -351,6 +411,162 @@ func TestSyncUpstreamModelCatalogEnrichesMappedGPT6TargetForOpenAIOAuth(t *testi
 	require.Contains(t, snapshot.Models, "gpt-6-luna")
 	require.Contains(t, snapshot.Models, "gpt-5.6-sol")
 	require.NotContains(t, snapshot.Models, "gpt-image-2")
+}
+
+func TestSyncUpstreamModelCatalogFillsNullAndMalformedCapabilityPlaceholdersFromRegistry(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"models":[{
+				"slug":"gpt-6.2-astra",
+				"reasoning":null,
+				"default_reasoning_level":null,
+				"supported_reasoning_levels":[null],
+				"input_modalities":[null],
+				"context_window":0,
+				"max_output_tokens":null
+			}]}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"openai": {
+					"id": "openai",
+					"models": {
+						"gpt-6.2-astra": {
+							"id":"gpt-6.2-astra",
+							"name":"GPT-6.2 Astra",
+							"description":"Frontier reasoning model",
+							"reasoning":true,
+							"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+							"modalities":{"input":["text","image","pdf"],"output":["text"]},
+							"limit":{"context":1050000,"output":128000}
+						}
+					}
+				}
+			}`)),
+		},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID: 121, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "oauth-token"},
+	}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Empty(t, catalog.Warnings)
+	metadata := catalog.Metadata["gpt-6.2-astra"]
+	require.NotNil(t, metadata.Reasoning)
+	require.True(t, *metadata.Reasoning)
+	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, metadata.SupportedReasoningLevels)
+	require.Equal(t, []string{"text", "image"}, metadata.InputModalities)
+	require.Equal(t, int64(1_050_000), metadata.ContextWindow)
+	require.Equal(t, int64(128_000), metadata.MaxOutputTokens)
+	require.NotNil(t, account.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestSyncUpstreamModelCatalogRejectsSnapshotWhenSourceChangesBeforePersist(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"models":[{
+			"slug":"gpt-6.2-astra",
+			"reasoning":true,
+			"supported_reasoning_levels":["low","medium","high","xhigh","max"],
+			"input_modalities":["text","image"],
+			"context_window":1050000
+		}]}`)),
+	}}}
+	repo := &upstreamModelMetadataRepoStub{err: ErrUpstreamModelMetadataSourceChanged}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID: 123, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "oauth-token"},
+	}
+
+	_, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+
+	require.Error(t, err)
+	require.ErrorIs(t, err, ErrUpstreamModelMetadataSourceChanged)
+	var syncErr *UpstreamModelSyncError
+	require.ErrorAs(t, err, &syncErr)
+	require.Equal(t, UpstreamModelSyncErrorConfiguration, syncErr.Kind)
+	require.Contains(t, syncErr.SafeMessage(), "retry")
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestSyncUpstreamModelCatalogFailsClosedWithoutGuardedPersistence(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(`{"models":[{
+			"slug":"gpt-6.2-astra",
+			"reasoning":true,
+			"supported_reasoning_levels":["low","medium","high","xhigh","max"],
+			"input_modalities":["text","image"],
+			"context_window":1050000
+		}]}`)),
+	}}}
+	repo := &unguardedUpstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID: 124, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "oauth-token"},
+	}
+
+	_, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+
+	require.Error(t, err)
+	var syncErr *UpstreamModelSyncError
+	require.ErrorAs(t, err, &syncErr)
+	require.Equal(t, UpstreamModelSyncErrorInternal, syncErr.Kind)
+	require.False(t, repo.updateExtraCalled)
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
+}
+
+func TestSyncUpstreamModelCatalogKeepsExplicitEmptyReasoningLevelsAuthoritative(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{"models":[{
+				"slug":"gpt-6.2-astra",
+				"reasoning":true,
+				"supported_reasoning_levels":[],
+				"input_modalities":["text","image"],
+				"context_window":1050000
+			}]}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"openai": {"id":"openai","models":{"gpt-6.2-astra":{
+					"id":"gpt-6.2-astra",
+					"reasoning":true,
+					"reasoning_options":[{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+					"modalities":{"input":["text","image"],"output":["text"]},
+					"limit":{"context":1050000,"output":128000}
+				}}}
+			}`)),
+		},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID: 122, Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "oauth-token"},
+	}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamModelMetadataIncompleteCode, catalog.Warnings[0].Code)
+	require.Empty(t, catalog.Metadata["gpt-6.2-astra"].SupportedReasoningLevels)
+	require.Nil(t, account.GetUpstreamModelMetadataSnapshot())
 }
 
 func TestExtractGrokUpstreamModelIDs(t *testing.T) {

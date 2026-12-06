@@ -641,7 +641,11 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'upstream_billing_probe',
 			extra -> 'ollama_cloud_usage_session',
 			extra -> 'ollama_cloud_usage_auto_refresh',
-			extra -> 'ollama_cloud_usage_snapshot'
+			extra -> 'ollama_cloud_usage_snapshot',
+			platform,
+			type,
+			credentials,
+			extra -> 'upstream_model_metadata'
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
@@ -667,6 +671,10 @@ func lockAndMergeAccountProbeExtra(
 		currentOllamaSession         []byte
 		currentOllamaAutoRefresh     []byte
 		currentOllamaSnapshot        []byte
+		currentPlatform              string
+		currentType                  string
+		currentCredentials           []byte
+		currentModelMetadata         []byte
 	)
 	if err := rows.Scan(
 		&identityUnchanged,
@@ -678,6 +686,10 @@ func lockAndMergeAccountProbeExtra(
 		&currentOllamaSession,
 		&currentOllamaAutoRefresh,
 		&currentOllamaSnapshot,
+		&currentPlatform,
+		&currentType,
+		&currentCredentials,
+		&currentModelMetadata,
 	); err != nil {
 		return nil, err
 	}
@@ -693,8 +705,27 @@ func lockAndMergeAccountProbeExtra(
 		service.OllamaCloudUsageSessionExtraKey,
 		service.OllamaCloudUsageAutoRefreshExtraKey,
 		service.OllamaCloudUsageSnapshotExtraKey,
+		service.UpstreamModelMetadataExtraKey,
 	} {
 		delete(extra, key)
+	}
+	var storedCredentials map[string]any
+	if len(currentCredentials) > 0 {
+		if err := json.Unmarshal(currentCredentials, &storedCredentials); err != nil {
+			return nil, err
+		}
+	}
+	storedAccount := &service.Account{
+		Platform:    currentPlatform,
+		Type:        currentType,
+		Credentials: storedCredentials,
+	}
+	if service.UpstreamModelMetadataSourceIdentity(storedAccount) == service.UpstreamModelMetadataSourceIdentity(account) {
+		if snapshot, ok, err := decodeAccountExtraJSON(currentModelMetadata); err != nil {
+			return nil, err
+		} else if ok {
+			extra[service.UpstreamModelMetadataExtraKey] = snapshot
+		}
 	}
 	probeAccount := service.IsUpstreamBillingProbeIdentity(account.Platform, account.Type)
 	probeEnabled := false
@@ -784,6 +815,59 @@ func decodeAccountExtraJSON(raw []byte) (any, bool, error) {
 	return value, true, nil
 }
 
+func lockAccountModelMetadataSources(
+	ctx context.Context,
+	client *dbent.Client,
+	ids []int64,
+) (map[int64]*service.Account, error) {
+	if len(ids) == 0 {
+		return map[int64]*service.Account{}, nil
+	}
+	if client == nil {
+		return nil, errors.New("account repository client is not configured")
+	}
+	rows, err := client.QueryContext(ctx, `
+		SELECT id, platform, type, credentials
+		FROM accounts
+		WHERE id = ANY($1) AND deleted_at IS NULL
+		ORDER BY id
+		FOR NO KEY UPDATE
+	`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	accounts := make(map[int64]*service.Account, len(ids))
+	for rows.Next() {
+		var (
+			id          int64
+			platform    string
+			accountType string
+			credentials []byte
+		)
+		if err := rows.Scan(&id, &platform, &accountType, &credentials); err != nil {
+			return nil, err
+		}
+		decoded := make(map[string]any)
+		if len(credentials) > 0 && string(credentials) != "null" {
+			if err := json.Unmarshal(credentials, &decoded); err != nil {
+				return nil, err
+			}
+		}
+		accounts[id] = &service.Account{
+			ID:          id,
+			Platform:    platform,
+			Type:        accountType,
+			Credentials: decoded,
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
 func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, credentials map[string]any) error {
 	payload, err := json.Marshal(normalizeJSONMap(credentials))
 	if err != nil {
@@ -807,11 +891,27 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 			client = tx.Client()
 		}
 	}
+	lockedAccounts, err := lockAccountModelMetadataSources(ctx, client, []int64{id})
+	if err != nil {
+		return err
+	}
+	currentAccount, ok := lockedAccounts[id]
+	if !ok {
+		return service.ErrAccountNotFound
+	}
+	updatedAccount := &service.Account{
+		Platform:    currentAccount.Platform,
+		Type:        currentAccount.Type,
+		Credentials: normalizeJSONMap(credentials),
+	}
+	modelMetadataSourceChanged := service.UpstreamModelMetadataSourceIdentity(currentAccount) !=
+		service.UpstreamModelMetadataSourceIdentity(updatedAccount)
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
 			credentials = $1::jsonb,
-			extra = CASE
+			extra = (
+				CASE
 				-- 凭证整体未变化 ⇒ Ollama 组身份必然未变化；顶层 DISTINCT 守卫防止
 				-- 非 Ollama 账号的无变化持久化误清探测快照或重写 NULL extra。
 				WHEN platform IN ('openai', 'anthropic')
@@ -835,10 +935,14 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 					AND credentials IS DISTINCT FROM $1::jsonb
 				THEN COALESCE(extra, '{}'::jsonb) - 'upstream_billing_probe'
 				ELSE extra
+				END
+			) - CASE
+				WHEN $3::boolean THEN ARRAY['upstream_model_metadata']::text[]
+				ELSE ARRAY[]::text[]
 			END,
 			updated_at = NOW()
 		WHERE id = $2 AND deleted_at IS NULL
-	`, string(payload), id)
+	`, string(payload), id, modelMetadataSourceChanged)
 	if err != nil {
 		return err
 	}
@@ -2629,6 +2733,79 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 	return nil
 }
 
+// UpdateUpstreamModelMetadataSnapshot persists a synchronized capability
+// snapshot only while the provider catalog used by the sync is still current.
+func (r *accountRepository) UpdateUpstreamModelMetadataSnapshot(
+	ctx context.Context,
+	account *service.Account,
+	snapshot service.UpstreamModelMetadataSnapshot,
+) error {
+	if account == nil {
+		return service.ErrAccountNilInput
+	}
+	if dbent.TxFromContext(ctx) == nil {
+		tx, err := r.client.Tx(ctx)
+		if errors.Is(err, dbent.ErrTxStarted) {
+			return r.updateUpstreamModelMetadataSnapshotInTx(ctx, account, snapshot)
+		}
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if err := r.updateUpstreamModelMetadataSnapshotInTx(dbent.NewTxContext(ctx, tx), account, snapshot); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		r.syncSchedulerAccountSnapshot(ctx, account.ID)
+		return nil
+	}
+	return r.updateUpstreamModelMetadataSnapshotInTx(ctx, account, snapshot)
+}
+
+func (r *accountRepository) updateUpstreamModelMetadataSnapshotInTx(
+	ctx context.Context,
+	account *service.Account,
+	snapshot service.UpstreamModelMetadataSnapshot,
+) error {
+	client := clientFromContext(ctx, r.client)
+	lockedAccounts, err := lockAccountModelMetadataSources(ctx, client, []int64{account.ID})
+	if err != nil {
+		return err
+	}
+	currentAccount, ok := lockedAccounts[account.ID]
+	if !ok {
+		return service.ErrAccountNotFound
+	}
+	if service.UpstreamModelMetadataSourceIdentity(currentAccount) != service.UpstreamModelMetadataSourceIdentity(account) {
+		return service.ErrUpstreamModelMetadataSourceChanged
+	}
+	payload, err := json.Marshal(map[string]any{service.UpstreamModelMetadataExtraKey: snapshot})
+	if err != nil {
+		return err
+	}
+	result, err := client.ExecContext(ctx, `
+		UPDATE accounts
+		SET
+			extra = COALESCE(extra, '{}'::jsonb) || $1::jsonb,
+			updated_at = NOW()
+		WHERE id = $2 AND deleted_at IS NULL
+	`, string(payload), account.ID)
+	if err != nil {
+		return err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return service.ErrAccountNotFound
+	}
+	return enqueueSchedulerOutbox(ctx, client, service.SchedulerOutboxEventAccountChanged, &account.ID, nil, nil)
+}
+
 // UpdateUpstreamBillingProbeSnapshot stores a probe result only while the
 // network identity used by that probe is still current.
 func (r *accountRepository) UpdateUpstreamBillingProbeSnapshot(
@@ -2826,11 +3003,33 @@ func ollamaCloudUsageSnapshotClearRequested(extra map[string]any) bool {
 	return ok && value == nil
 }
 
+func upstreamModelMetadataSnapshotClearRequested(extra map[string]any) bool {
+	value, ok := extra[service.UpstreamModelMetadataExtraKey]
+	return ok && value == nil
+}
+
+func updatesUpstreamModelMetadataSource(credentials map[string]any) bool {
+	for _, key := range []string{"base_url", "api_base_urls", "api_protocol", "account_mode"} {
+		if _, ok := credentials[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates service.AccountBulkUpdate) (int64, error) {
 	if len(ids) == 0 {
 		return 0, nil
 	}
 	updates.Extra = stripCodexFingerprintSeedFromExtraUpdate(updates.Extra)
+
+	baseCtx := ctx
+	contextTx := dbent.TxFromContext(ctx)
+	exec := r.sql
+	var tx *dbent.Tx
+	if contextTx != nil {
+		exec = contextTx.Client()
+	}
 
 	setClauses := make([]string, 0, 8)
 	args := make([]any, 0, 8)
@@ -2908,6 +3107,49 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		idx++
 	}
 
+	modelMetadataSourceChangedIDs := make([]int64, 0)
+	if updatesUpstreamModelMetadataSource(updates.Credentials) {
+		if contextTx == nil && r.client != nil {
+			var txErr error
+			tx, txErr = r.client.Tx(ctx)
+			if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {
+				return 0, txErr
+			}
+			if tx != nil {
+				defer func() { _ = tx.Rollback() }()
+				ctx = dbent.NewTxContext(ctx, tx)
+				exec = tx.Client()
+			}
+		}
+		if client := clientFromContext(ctx, r.client); client != nil {
+			lockedAccounts, err := lockAccountModelMetadataSources(ctx, client, ids)
+			if err != nil {
+				return 0, err
+			}
+			for _, id := range ids {
+				currentAccount, ok := lockedAccounts[id]
+				if !ok {
+					continue
+				}
+				mergedCredentials := copyJSONMap(currentAccount.Credentials)
+				if mergedCredentials == nil {
+					mergedCredentials = make(map[string]any)
+				}
+				for key, value := range updates.Credentials {
+					mergedCredentials[key] = value
+				}
+				updatedAccount := &service.Account{
+					Platform:    currentAccount.Platform,
+					Type:        currentAccount.Type,
+					Credentials: mergedCredentials,
+				}
+				if service.UpstreamModelMetadataSourceIdentity(currentAccount) != service.UpstreamModelMetadataSourceIdentity(updatedAccount) {
+					modelMetadataSourceChangedIDs = append(modelMetadataSourceChangedIDs, id)
+				}
+			}
+		}
+	}
+
 	ollamaGroupIdentityChanges := make([]string, 0, 2)
 	if _, ok := updates.Credentials["api_key"]; ok {
 		ollamaGroupIdentityChanges = append(ollamaGroupIdentityChanges, "credentials -> 'api_key' IS DISTINCT FROM "+credentialPlaceholder+"::jsonb -> 'api_key'")
@@ -2918,7 +3160,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 				" AND "+ollamaCloudBaseURLMatchesSQL(credentialPlaceholder+"::jsonb ->> 'base_url'")+")")
 	}
 
-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || updates.EnsureCodexFingerprintSeed {
+	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || len(modelMetadataSourceChangedIDs) > 0 || updates.EnsureCodexFingerprintSeed {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
 		if len(updates.Extra) > 0 {
 			payload, err := json.Marshal(updates.Extra)
@@ -2933,6 +3175,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			}
 			if ollamaCloudUsageSnapshotClearRequested(updates.Extra) {
 				extraExpression = "(" + extraExpression + ") - 'ollama_cloud_usage_snapshot'"
+			}
+			if upstreamModelMetadataSnapshotClearRequested(updates.Extra) {
+				extraExpression = "(" + extraExpression + ") - 'upstream_model_metadata'"
 			}
 		}
 		eligibleAccount := "platform IN ('openai', 'anthropic') AND type = 'apikey'"
@@ -2957,6 +3202,12 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		} else if snapshotIdentityChanged != "" {
 			extraExpression = "CASE WHEN " + snapshotIdentityChanged + " THEN (" + extraExpression + ") - 'ollama_cloud_usage_snapshot' ELSE " + extraExpression + " END"
 		}
+		if len(modelMetadataSourceChangedIDs) > 0 {
+			changedIDsPlaceholder := "$" + itoa(idx)
+			extraExpression = "CASE WHEN id = ANY(" + changedIDsPlaceholder + ") THEN (" + extraExpression + ") - 'upstream_model_metadata' ELSE " + extraExpression + " END"
+			args = append(args, pq.Array(modelMetadataSourceChangedIDs))
+			idx++
+		}
 		if updates.EnsureCodexFingerprintSeed {
 			extraExpression = ensureCodexFingerprintSeedSQL(extraExpression)
 		}
@@ -2977,14 +3228,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		args = append(args, service.AccountTypeAPIKey)
 	}
 	query := "UPDATE accounts SET " + joinClauses(setClauses, ", ") + whereClause
-
-	baseCtx := ctx
-	contextTx := dbent.TxFromContext(ctx)
-	exec := r.sql
-	var tx *dbent.Tx
-	if contextTx != nil {
-		exec = contextTx.Client()
-	} else if r.client != nil {
+	if contextTx == nil && tx == nil && r.client != nil {
 		var txErr error
 		tx, txErr = r.client.Tx(ctx)
 		if txErr != nil && !errors.Is(txErr, dbent.ErrTxStarted) {

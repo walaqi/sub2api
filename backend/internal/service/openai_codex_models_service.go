@@ -1733,6 +1733,7 @@ func (s *OpenAIGatewayService) fetchCodexModelsManifestUpstream(ctx context.Cont
 	if request.useAPIKeyUpstream {
 		body, err = completeAPIKeyCodexModelsManifestMetadata(
 			body,
+			request.credentialAccount,
 			false,
 			request.credentialAccount != nil && isOfficialOpenAIModelsBaseURL(request.credentialAccount.GetOpenAIBaseURL()),
 		)
@@ -1914,6 +1915,7 @@ func (s *OpenAIGatewayService) CompleteAPIKeyCodexModelsManifestForClient(manife
 	}
 	body, err = completeAPIKeyCodexModelsManifestMetadata(
 		body,
+		account,
 		true,
 		isOfficialOpenAIModelsBaseURL(account.GetOpenAIBaseURL()),
 	)
@@ -1955,12 +1957,17 @@ func applySyncedAPIKeyCodexModelMetadata(body []byte, account *Account, overwrit
 			continue
 		}
 		slug = strings.TrimSpace(slug)
-		metadata, ok := snapshot.Models[slug]
+		lookupModel, metadata, ok := resolveAccountUpstreamModelMetadata(account, slug)
 		if !ok {
 			continue
 		}
+		if lookupModel != slug {
+			metadata.DisplayName = slug
+			metadata.Description = configuredCodexCustomDescription
+		}
 
-		descriptor := newConfiguredCodexModelDescriptor(slug)
+		descriptor := newConfiguredCodexModelDescriptor(lookupModel)
+		descriptor.Slug = slug
 		applyUpstreamModelMetadataToCodexDescriptor(
 			&descriptor,
 			codexModelMetadataOverride{UpstreamModelMetadata: metadata},
@@ -2034,7 +2041,7 @@ func applySyncedAPIKeyCodexModelMetadata(body []byte, account *Account, overwrit
 	return updated, nil
 }
 
-func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll, officialOpenAI bool) ([]byte, error) {
+func completeAPIKeyCodexModelsManifestMetadata(body []byte, account *Account, completeAll, officialOpenAI bool) ([]byte, error) {
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return nil, fmt.Errorf("decode JSON object: %w", err)
@@ -2055,7 +2062,7 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll, officia
 				filtered = append(filtered, rawModel)
 				continue
 			}
-			if !isOfficialOpenAICodexCatalogModel(model.Slug) {
+			if !isOfficialOpenAICodexCatalogModel(apiKeyCodexManifestEffectiveModelID(account, model.Slug)) {
 				changed = true
 				continue
 			}
@@ -2076,14 +2083,20 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll, officia
 		if slug == "" {
 			continue
 		}
+		effectiveModelID := apiKeyCodexManifestEffectiveModelID(account, slug)
 
-		completeDescriptor := completeAll || isDeepSeekCodexModel(slug)
-		forceOfficialImage := officialOpenAI && isOpenAICodexImageInputModel(slug)
+		completeDescriptor := completeAll || isDeepSeekCodexModel(effectiveModelID)
+		forceOfficialImage := officialOpenAI && isOpenAICodexImageInputModel(effectiveModelID)
 		if !completeDescriptor && !forceOfficialImage {
 			continue
 		}
 
-		descriptor := newConfiguredCodexModelDescriptor(slug)
+		descriptor := newConfiguredCodexModelDescriptor(effectiveModelID)
+		descriptor.Slug = slug
+		if effectiveModelID != slug {
+			descriptor.DisplayName = slug
+			descriptor.Description = configuredCodexCustomDescription
+		}
 		if forceOfficialImage {
 			descriptor.InputModalities = []string{"text", "image"}
 			descriptor.SupportsImageDetailOriginal = true
@@ -2144,6 +2157,19 @@ func completeAPIKeyCodexModelsManifestMetadata(body []byte, completeAll, officia
 		return nil, fmt.Errorf("encode JSON object: %w", err)
 	}
 	return completed, nil
+}
+
+func apiKeyCodexManifestEffectiveModelID(account *Account, slug string) string {
+	slug = strings.TrimSpace(slug)
+	if account == nil || slug == "" {
+		return slug
+	}
+	mappedModel, matched := account.ResolveMappedModel(slug)
+	mappedModel = strings.TrimSpace(mappedModel)
+	if !matched || mappedModel == "" {
+		return slug
+	}
+	return mappedModel
 }
 
 func mergeMissingCodexModelFields(current, defaults map[string]json.RawMessage) (bool, error) {

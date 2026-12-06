@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,8 @@ const (
 	UpstreamModelMetadataExtraKey             = "upstream_model_metadata"
 	UpstreamModelMetadataIncompleteCode       = "upstream_model_metadata_incomplete"
 )
+
+var ErrUpstreamModelMetadataSourceChanged = errors.New("account model metadata source changed during sync")
 
 type UpstreamModelMetadata struct {
 	ID                       string   `json:"id"`
@@ -163,6 +166,21 @@ func (a *Account) GetUpstreamModelMetadata(modelID string) (UpstreamModelMetadat
 	}
 	metadata, ok := snapshot.Models[strings.TrimSpace(modelID)]
 	return metadata, ok
+}
+
+func resolveAccountUpstreamModelMetadata(account *Account, modelID string) (string, UpstreamModelMetadata, bool) {
+	if account == nil {
+		return "", UpstreamModelMetadata{}, false
+	}
+	lookupModel := strings.TrimSpace(modelID)
+	if mappedModel, matched := account.ResolveMappedModel(lookupModel); matched {
+		lookupModel = strings.TrimSpace(mappedModel)
+		if lookupModel == "" {
+			return "", UpstreamModelMetadata{}, false
+		}
+	}
+	metadata, ok := account.GetUpstreamModelMetadata(lookupModel)
+	return lookupModel, metadata, ok
 }
 
 // UpstreamModelSyncErrorKind classifies model sync failures for safe HTTP mapping.
@@ -309,7 +327,10 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 			SyncedAt: time.Now().UTC().Format(time.RFC3339),
 			Models:   completeMetadata,
 		}
-		if err := s.accountRepo.UpdateExtra(ctx, account.ID, map[string]any{UpstreamModelMetadataExtraKey: snapshot}); err != nil {
+		if err := s.persistUpstreamModelMetadataSnapshot(ctx, account, snapshot); err != nil {
+			if errors.Is(err, ErrUpstreamModelMetadataSourceChanged) {
+				return nil, newUpstreamModelSyncConfigError("Account upstream changed during model sync; retry the sync", err)
+			}
 			return nil, newUpstreamModelSyncInternalError("Failed to save upstream model metadata", err)
 		}
 		account.SetUpstreamModelMetadataSnapshot(snapshot)
@@ -322,6 +343,21 @@ func (s *AccountTestService) SyncUpstreamModelCatalog(ctx context.Context, accou
 		})
 	}
 	return catalog, nil
+}
+
+type upstreamModelMetadataSnapshotWriter interface {
+	UpdateUpstreamModelMetadataSnapshot(context.Context, *Account, UpstreamModelMetadataSnapshot) error
+}
+
+func (s *AccountTestService) persistUpstreamModelMetadataSnapshot(
+	ctx context.Context,
+	account *Account,
+	snapshot UpstreamModelMetadataSnapshot,
+) error {
+	if writer, ok := s.accountRepo.(upstreamModelMetadataSnapshotWriter); ok {
+		return writer.UpdateUpstreamModelMetadataSnapshot(ctx, account, snapshot)
+	}
+	return errors.New("account repository does not support guarded upstream model metadata persistence")
 }
 
 func upstreamModelSyncStatusCode(err error) int {
@@ -793,6 +829,21 @@ func upstreamModelRegistryBaseURL(account *Account) string {
 	}
 }
 
+// UpstreamModelMetadataSourceIdentity identifies the provider catalog that a
+// synchronized capability snapshot describes. Authentication and model mapping
+// changes do not alter this identity; platform, account type, and upstream base
+// URL changes do.
+func UpstreamModelMetadataSourceIdentity(account *Account) string {
+	if account == nil {
+		return ""
+	}
+	return strings.Join([]string{
+		strings.ToLower(strings.TrimSpace(account.Platform)),
+		strings.ToLower(strings.TrimSpace(account.Type)),
+		normalizeUpstreamModelMetadataSourceBaseURL(upstreamModelRegistryBaseURL(account)),
+	}, "\x00")
+}
+
 func matchModelsDevProvider(registry map[string]modelsDevProvider, accountBaseURL string) (modelsDevProvider, bool) {
 	if provider, ok := matchModelsDevProviderByAPIURL(registry, accountBaseURL); ok {
 		return provider, true
@@ -869,6 +920,22 @@ func normalizeModelRegistryBaseURL(raw string) string {
 	path := strings.TrimRight(parsed.Path, "/")
 	if strings.HasSuffix(strings.ToLower(path), "/models") {
 		path = strings.TrimRight(path[:len(path)-len("/models")], "/")
+	}
+	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + path
+}
+
+func normalizeUpstreamModelMetadataSourceBaseURL(raw string) string {
+	normalized := normalizeModelRegistryBaseURL(raw)
+	if normalized == "" {
+		return ""
+	}
+	parsed, err := url.Parse(normalized)
+	if err != nil {
+		return normalized
+	}
+	path := strings.TrimRight(parsed.Path, "/")
+	if strings.HasSuffix(strings.ToLower(path), "/v1") {
+		path = strings.TrimRight(path[:len(path)-len("/v1")], "/")
 	}
 	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + path
 }
@@ -1513,24 +1580,31 @@ func markUpstreamModelMetadataObservations(metadata *UpstreamModelMetadata, raw 
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		return
 	}
-	_, metadata.reasoningObserved = fields["reasoning"]
-	_, metadata.defaultReasoningLevelObserved = fields["default_reasoning_level"]
-	_, supportedLevelsObserved := fields["supported_reasoning_levels"]
-	_, reasoningOptionsObserved := fields["reasoning_options"]
+	reasoningRaw, reasoningPresent := fields["reasoning"]
+	metadata.reasoningObserved = reasoningPresent && metadata.Reasoning != nil && jsonRawIsNonNull(reasoningRaw)
+	defaultRaw, defaultPresent := fields["default_reasoning_level"]
+	metadata.defaultReasoningLevelObserved = defaultPresent && metadata.DefaultReasoningLevel != "" && jsonRawIsNonNull(defaultRaw)
+	supportedRaw, supportedPresent := fields["supported_reasoning_levels"]
+	optionsRaw, optionsPresent := fields["reasoning_options"]
+	hasReasoningLevels := len(metadata.SupportedReasoningLevels) > 0
+	supportedLevelsObserved := supportedPresent && jsonRawArrayExplicitOrHasValues(supportedRaw, hasReasoningLevels)
+	reasoningOptionsObserved := optionsPresent && jsonRawArrayExplicitOrHasValues(optionsRaw, hasReasoningLevels)
 	metadata.supportedReasoningLevelsObserved = supportedLevelsObserved || reasoningOptionsObserved
-	_, metadata.inputModalitiesObserved = fields["input_modalities"]
-	if nested, ok := fields["modalities"]; ok && jsonObjectHasField(nested, "input") {
+	inputRaw, inputPresent := fields["input_modalities"]
+	hasInputModalities := len(normalizeCodexInputModalities(metadata.InputModalities)) > 0
+	metadata.inputModalitiesObserved = inputPresent && jsonRawArrayExplicitOrHasValues(inputRaw, hasInputModalities)
+	if nested, ok := fields["modalities"]; ok && jsonObjectArrayFieldExplicitOrHasValues(nested, "input", hasInputModalities) {
 		metadata.inputModalitiesObserved = true
 	}
-	_, metadata.contextWindowObserved = fields["context_window"]
-	if _, ok := fields["max_context_window"]; ok {
+	metadata.contextWindowObserved = jsonObjectPositiveNumberFieldObserved(fields, "context_window")
+	if jsonObjectPositiveNumberFieldObserved(fields, "max_context_window") {
 		metadata.contextWindowObserved = true
 	}
-	if nested, ok := fields["limit"]; ok && jsonObjectHasField(nested, "context") {
+	if nested, ok := fields["limit"]; ok && jsonObjectPositiveNumberFieldObservedRaw(nested, "context") {
 		metadata.contextWindowObserved = true
 	}
-	_, metadata.maxOutputTokensObserved = fields["max_output_tokens"]
-	if nested, ok := fields["limit"]; ok && jsonObjectHasField(nested, "output") {
+	metadata.maxOutputTokensObserved = jsonObjectPositiveNumberFieldObserved(fields, "max_output_tokens")
+	if nested, ok := fields["limit"]; ok && jsonObjectPositiveNumberFieldObservedRaw(nested, "output") {
 		metadata.maxOutputTokensObserved = true
 	}
 	if metadata.supportedReasoningLevelsObserved && len(metadata.SupportedReasoningLevels) > 0 {
@@ -1540,6 +1614,50 @@ func markUpstreamModelMetadataObservations(metadata *UpstreamModelMetadata, raw 
 		}
 		metadata.reasoningObserved = true
 	}
+}
+
+func jsonRawIsNonNull(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func jsonRawArrayExplicitOrHasValues(raw json.RawMessage, hasValues bool) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '[' || trimmed[len(trimmed)-1] != ']' {
+		return false
+	}
+	var values []json.RawMessage
+	if err := json.Unmarshal(trimmed, &values); err != nil {
+		return false
+	}
+	return len(values) == 0 || hasValues
+}
+
+func jsonObjectArrayFieldExplicitOrHasValues(raw json.RawMessage, field string, hasValues bool) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	value, ok := fields[field]
+	return ok && jsonRawArrayExplicitOrHasValues(value, hasValues)
+}
+
+func jsonObjectPositiveNumberFieldObserved(fields map[string]json.RawMessage, field string) bool {
+	raw, ok := fields[field]
+	return ok && jsonRawPositiveNumber(raw)
+}
+
+func jsonObjectPositiveNumberFieldObservedRaw(raw json.RawMessage, field string) bool {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return false
+	}
+	return jsonObjectPositiveNumberFieldObserved(fields, field)
+}
+
+func jsonRawPositiveNumber(raw json.RawMessage) bool {
+	var value float64
+	return json.Unmarshal(raw, &value) == nil && value > 0
 }
 
 func jsonObjectHasField(raw json.RawMessage, field string) bool {
