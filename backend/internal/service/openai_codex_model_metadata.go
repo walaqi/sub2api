@@ -214,6 +214,7 @@ func intersectUpstreamModelMetadata(modelID string, candidates []UpstreamModelMe
 func applyUpstreamModelMetadataToCodexDescriptor(
 	descriptor *configuredCodexModelDescriptor,
 	metadata codexModelMetadataOverride,
+	effectiveModelID string,
 ) {
 	if descriptor == nil {
 		return
@@ -240,6 +241,7 @@ func applyUpstreamModelMetadataToCodexDescriptor(
 			descriptor.DefaultReasoningLevel = nil
 			descriptor.SupportedReasoningLevels = []configuredCodexReasoningLevel{}
 		} else {
+			levels = extendCodexReasoningLevelsForModel(effectiveModelID, levels)
 			defaultLevel := normalizeReasoningLevel(metadata.DefaultReasoningLevel)
 			if !stringSliceContains(levels, defaultLevel) {
 				if descriptor.DefaultReasoningLevel != nil {
@@ -270,6 +272,40 @@ func applyUpstreamModelMetadataToCodexDescriptor(
 	if metadata.ContextWindow > 0 {
 		descriptor.ContextWindow = metadata.ContextWindow
 		descriptor.MaxContextWindow = metadata.ContextWindow
+	}
+}
+
+func extendCodexReasoningLevelsForModel(modelID string, levels []string) []string {
+	if !codexSupportsUltraReasoning(modelID) ||
+		!stringSliceContains(levels, "max") ||
+		stringSliceContains(levels, "ultra") {
+		return levels
+	}
+	return append(levels, "ultra")
+}
+
+func codexSupportsUltraReasoning(modelID string) bool {
+	normalized := canonicalizeOpenAIModelAliasSpelling(modelID)
+	if normalized == "" {
+		return false
+	}
+	for _, prefix := range []string{"gpt-5.6-sol", "gpt-5.6-terra"} {
+		if normalized == prefix || strings.HasPrefix(normalized, prefix+"-") {
+			return true
+		}
+	}
+	if !strings.HasPrefix(normalized, "gpt-6-") && !strings.HasPrefix(normalized, "gpt-6.") {
+		return false
+	}
+	parts := strings.Split(normalized, "-")
+	if len(parts) < 3 || parts[0] != "gpt" || (parts[1] != "6" && !strings.HasPrefix(parts[1], "6.")) {
+		return false
+	}
+	switch parts[2] {
+	case "astra", "sol", "terra":
+		return true
+	default:
+		return false
 	}
 }
 

@@ -899,6 +899,115 @@ func TestSyncUpstreamModelCatalogUsesConfiguredTargetsForCapabilitiesWhenListEnd
 	require.NotNil(t, repo.updates)
 }
 
+func TestSyncUpstreamModelCatalogIncludesGroupConfiguredModelsForCapabilities(t *testing.T) {
+	upstream := &httpUpstreamRecorder{responses: []*http.Response{
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"models": [{
+					"slug": "gpt-5.6-sol",
+					"reasoning": true,
+					"supported_reasoning_levels": [{"effort":"low"},{"effort":"medium"},{"effort":"high"}],
+					"input_modalities": ["text", "image"],
+					"context_window": 400000
+				}]
+			}`)),
+		},
+		{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body: io.NopCloser(strings.NewReader(`{
+				"openai": {
+					"id": "openai",
+					"models": {
+						"gpt-6.2-astra": {
+							"id": "gpt-6.2-astra",
+							"name": "GPT-6.2 Astra",
+							"reasoning": true,
+							"reasoning_options": [{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+							"modalities": {"input":["text","image","pdf"],"output":["text"]},
+							"limit": {"context":1050000,"output":128000}
+						},
+						"gpt-6-luna": {
+							"id": "gpt-6-luna",
+							"name": "GPT-6 Luna",
+							"reasoning": true,
+							"reasoning_options": [{"type":"effort","values":["low","medium","high","xhigh","max"]}],
+							"modalities": {"input":["text","image"],"output":["text"]},
+							"limit": {"context":272000,"output":100000}
+						}
+					}
+				}
+			}`)),
+		},
+	}}
+	repo := &upstreamModelMetadataRepoStub{}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: upstreamModelSyncTestConfig()}
+	account := &Account{
+		ID:       100,
+		Platform: PlatformOpenAI,
+		Type:     AccountTypeOAuth,
+		Extra: map[string]any{
+			"openai_passthrough": true,
+		},
+		Credentials: map[string]any{
+			"access_token": "openai-oauth-token",
+			"model_mapping": map[string]any{
+				"gpt-5.4-mini": "gpt-6-luna",
+			},
+		},
+		Groups: []*Group{{
+			Platform: PlatformOpenAI,
+			ModelsListConfig: GroupModelsListConfig{
+				Enabled: true,
+				Models:  []string{"gpt-6.2-astra", "gpt-5.4-mini", "gpt-*", ""},
+			},
+		}},
+	}
+
+	catalog, err := svc.SyncUpstreamModelCatalog(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, []string{"gpt-5.6-sol"}, catalog.Models)
+	require.Empty(t, catalog.Warnings)
+	require.Len(t, upstream.requests, 2)
+	require.Contains(t, catalog.Metadata, "gpt-6.2-astra")
+	require.Contains(t, catalog.Metadata, "gpt-6-luna")
+	require.NotContains(t, catalog.Metadata, "gpt-5.4-mini")
+	require.NotContains(t, catalog.Metadata, "gpt-*")
+
+	snapshot := account.GetUpstreamModelMetadataSnapshot()
+	require.NotNil(t, snapshot)
+	require.Contains(t, snapshot.Models, "gpt-6.2-astra")
+	require.Contains(t, snapshot.Models, "gpt-6-luna")
+
+	body, err := buildCodexModelsManifestForAccounts(
+		PlatformOpenAI,
+		[]string{"gpt-6.2-astra", "gpt-5.4-mini"},
+		[]Account{*account},
+		nil,
+		true,
+	)
+	require.NoError(t, err)
+	models := decodeCodexManifestModels(t, body)
+	require.Len(t, models, 2)
+	modelsBySlug := make(map[string]map[string]any, len(models))
+	for _, model := range models {
+		modelsBySlug[model["slug"].(string)] = model
+	}
+
+	astra := modelsBySlug["gpt-6.2-astra"]
+	require.Equal(t, "low", astra["default_reasoning_level"])
+	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, effortsFromManifestModel(t, astra))
+	require.Equal(t, float64(1_050_000), astra["context_window"])
+	require.ElementsMatch(t, []any{"text", "image"}, astra["input_modalities"])
+
+	luna := modelsBySlug["gpt-5.4-mini"]
+	require.Equal(t, "low", luna["default_reasoning_level"])
+	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, effortsFromManifestModel(t, luna))
+	require.Equal(t, float64(272_000), luna["context_window"])
+}
+
 func TestSyncUpstreamModelCatalogDoesNotUseConfiguredModelsForRealUpstreamFailures(t *testing.T) {
 	tests := []struct {
 		name       string

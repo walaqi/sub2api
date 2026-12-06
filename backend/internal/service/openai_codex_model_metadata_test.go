@@ -383,3 +383,63 @@ func TestBuildCodexModelsManifestForGroupDoesNotAdvertiseNoneWhenAccountReasonin
 	require.False(t, hasDefault)
 	require.Empty(t, models[0]["supported_reasoning_levels"])
 }
+
+func TestExtendCodexReasoningLevelsForModelAddsLocalUltraOnlyForEligibleModels(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		modelID string
+		levels  []string
+		want    []string
+	}{
+		{
+			name:    "gpt 6.2 astra",
+			modelID: "gpt-6.2-astra",
+			levels:  []string{"low", "medium", "high", "xhigh", "max"},
+			want:    []string{"low", "medium", "high", "xhigh", "max", "ultra"},
+		},
+		{
+			name:    "gpt 6 sol healthcare",
+			modelID: "gpt-6.1-sol-healthcare",
+			levels:  []string{"low", "high", "max"},
+			want:    []string{"low", "high", "max", "ultra"},
+		},
+		{
+			name:    "gpt 6 luna",
+			modelID: "gpt-6-luna",
+			levels:  []string{"low", "high", "max"},
+			want:    []string{"low", "high", "max"},
+		},
+		{
+			name:    "astral is not astra",
+			modelID: "gpt-6.2-astral",
+			levels:  []string{"low", "high", "max"},
+			want:    []string{"low", "high", "max"},
+		},
+		{
+			name:    "solitude is not sol",
+			modelID: "gpt-6.2-solitude",
+			levels:  []string{"low", "high", "max"},
+			want:    []string{"low", "high", "max"},
+		},
+		{
+			name:    "later sol suffix does not override luna family",
+			modelID: "gpt-6.2-luna-sol",
+			levels:  []string{"low", "high", "max"},
+			want:    []string{"low", "high", "max"},
+		},
+		{
+			name:    "eligible model without max",
+			modelID: "gpt-6.2-astra",
+			levels:  []string{"low", "high"},
+			want:    []string{"low", "high"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, extendCodexReasoningLevelsForModel(tt.modelID, tt.levels))
+		})
+	}
+}

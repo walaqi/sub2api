@@ -88,7 +88,7 @@ func TestUpdateAccountPreservesSyncedUpstreamModelMetadataOverStaleExtra(t *test
 	models := decodeCodexManifestModels(t, body)
 	require.Len(t, models, 1)
 	require.Equal(t, "low", models[0]["default_reasoning_level"])
-	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, effortsFromManifestModel(t, models[0]))
+	require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, effortsFromManifestModel(t, models[0]))
 }
 
 func TestUpdateAccountExtraCannotOverwriteManagedUpstreamModelMetadata(t *testing.T) {

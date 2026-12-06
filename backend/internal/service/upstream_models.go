@@ -385,6 +385,25 @@ func configuredUpstreamModelsForCapabilitySync(account *Account) []string {
 		}
 		models = append(models, mappedModel)
 	}
+	for _, group := range account.Groups {
+		if group == nil || !group.CustomModelsListEnabled() {
+			continue
+		}
+		for _, configuredModel := range group.ModelsListConfig.Models {
+			configuredModel = strings.TrimSpace(configuredModel)
+			if configuredModel == "" || strings.Contains(configuredModel, "*") {
+				continue
+			}
+			if mappedModel, matched := account.ResolveMappedModel(configuredModel); matched {
+				mappedModel = strings.TrimSpace(mappedModel)
+				if mappedModel == "" || strings.Contains(mappedModel, "*") {
+					continue
+				}
+				configuredModel = mappedModel
+			}
+			models = append(models, configuredModel)
+		}
+	}
 	return dedupeAndSortModelIDs(models)
 }
 

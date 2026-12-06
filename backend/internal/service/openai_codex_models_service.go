@@ -811,7 +811,7 @@ func buildCodexModelsManifest(
 			descriptor.InputModalities = []string{"text", "image"}
 		}
 		if metadata, ok := modelMetadata[modelID]; ok {
-			applyUpstreamModelMetadataToCodexDescriptor(&descriptor, metadata)
+			applyUpstreamModelMetadataToCodexDescriptor(&descriptor, metadata, metadataModelID)
 		}
 		if metadataModelID != modelID {
 			descriptor.DisplayName = modelID
@@ -1971,6 +1971,7 @@ func applySyncedAPIKeyCodexModelMetadata(body []byte, account *Account, overwrit
 		applyUpstreamModelMetadataToCodexDescriptor(
 			&descriptor,
 			codexModelMetadataOverride{UpstreamModelMetadata: metadata},
+			lookupModel,
 		)
 		descriptorBody, err := json.Marshal(descriptor)
 		if err != nil {

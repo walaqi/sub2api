@@ -1917,7 +1917,7 @@ func TestCompleteAPIKeyCodexModelsManifestForClientUsesMappedTargetMetadata(t *t
 			require.Equal(t, "astra-alias", models[0]["display_name"])
 			require.Equal(t, configuredCodexCustomDescription, models[0]["description"])
 			require.Equal(t, "low", models[0]["default_reasoning_level"])
-			require.Equal(t, []string{"low", "medium", "high", "xhigh", "max"}, effortsFromManifestModel(t, models[0]))
+			require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, effortsFromManifestModel(t, models[0]))
 			require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
 			require.EqualValues(t, 1_050_000, models[0]["context_window"])
 		})
