@@ -45,9 +45,9 @@ func groupCodexModelMetadata(
 			}
 		}
 	}
-	explicitTargetsConflict := explicitClaims && codexExplicitModelTargetsConflictForPlatform(accounts, platform, modelID)
 	publicAlias := upstreamModel != modelID
 	candidates := make([]UpstreamModelMetadata, 0)
+	missingMetadata := false
 	for i := range accounts {
 		account := &accounts[i]
 		if account.Platform != platform {
@@ -70,20 +70,21 @@ func groupCodexModelMetadata(
 		}
 		metadata, ok := account.GetUpstreamModelMetadata(lookupModel)
 		if !ok {
-			if explicitTargetsConflict {
-				return codexModelMetadataOverride{
-					reasoningConflict:       true,
-					inputModalitiesConflict: true,
-				}, true
-			}
-			return codexModelMetadataOverride{}, false
+			missingMetadata = true
+			continue
 		}
 		candidates = append(candidates, metadata)
 	}
 	if len(candidates) == 0 {
 		return codexModelMetadataOverride{}, false
 	}
-	metadata := intersectUpstreamModelMetadata(modelID, candidates)
+	metadata := unionUpstreamModelMetadata(modelID, candidates)
+	// A missing snapshot is not evidence that the account supports image input
+	// or a larger context window. Keep these fields conservative in that case.
+	if missingMetadata {
+		metadata.InputModalities = nil
+		metadata.ContextWindow = 0
+	}
 	if publicAlias {
 		metadata.DisplayName = modelID
 		metadata.Description = configuredCodexCustomDescription
@@ -105,110 +106,76 @@ func codexExplicitModelTargetsConflict(accounts []Account, modelID string) bool 
 	return len(targets) > 1
 }
 
-func codexExplicitModelTargetsConflictForPlatform(accounts []Account, platform, modelID string) bool {
-	targets := make(map[string]struct{})
-	for i := range accounts {
-		account := &accounts[i]
-		if account.Platform != platform {
-			continue
-		}
-		mappedModel, matched := account.ResolveMappedModel(modelID)
-		mappedModel = strings.TrimSpace(mappedModel)
-		if !matched || mappedModel == "" {
-			continue
-		}
-		targets[mappedModel] = struct{}{}
-	}
-	return len(targets) > 1
-}
-
-func intersectUpstreamModelMetadata(modelID string, candidates []UpstreamModelMetadata) codexModelMetadataOverride {
+func unionUpstreamModelMetadata(modelID string, candidates []UpstreamModelMetadata) codexModelMetadataOverride {
 	result := codexModelMetadataOverride{UpstreamModelMetadata: UpstreamModelMetadata{ID: strings.TrimSpace(modelID)}}
 	for _, candidate := range candidates {
-		if result.DisplayName == "" && strings.TrimSpace(candidate.DisplayName) != "" {
-			result.DisplayName = strings.TrimSpace(candidate.DisplayName)
+		if name := strings.TrimSpace(candidate.DisplayName); name != "" &&
+			(result.DisplayName == "" || name < result.DisplayName) {
+			result.DisplayName = name
 		}
-		if result.Description == "" && strings.TrimSpace(candidate.Description) != "" {
-			result.Description = strings.TrimSpace(candidate.Description)
+		if description := strings.TrimSpace(candidate.Description); description != "" &&
+			(result.Description == "" || description < result.Description) {
+			result.Description = description
 		}
 	}
 
-	reasoningKnown := true
-	reasoningValue := false
-	for i, candidate := range candidates {
-		if candidate.Reasoning == nil {
-			reasoningKnown = false
-			break
-		}
-		if i == 0 {
-			reasoningValue = *candidate.Reasoning
-			continue
-		}
-		if reasoningValue != *candidate.Reasoning {
-			reasoningKnown = false
-			result.reasoningConflict = true
-			break
-		}
-	}
-	if reasoningKnown {
-		result.Reasoning = &reasoningValue
-		if reasoningValue {
-			levels := normalizeReasoningLevels(candidates[0].SupportedReasoningLevels)
-			for _, candidate := range candidates[1:] {
-				levels = intersectOrderedStrings(levels, normalizeReasoningLevels(candidate.SupportedReasoningLevels))
-			}
-			result.SupportedReasoningLevels = levels
-			if len(levels) == 0 {
-				result.reasoningConflict = true
+	var reasoningKnown, reasoningSupported bool
+	levels := make(map[string]struct{})
+	modalities := make(map[string]struct{})
+	defaults := make(map[string]struct{})
+	for _, candidate := range candidates {
+		if candidate.Reasoning != nil {
+			reasoningKnown = true
+			if *candidate.Reasoning {
+				reasoningSupported = true
 			} else {
-				sharedDefault := normalizeReasoningLevel(candidates[0].DefaultReasoningLevel)
-				for _, candidate := range candidates[1:] {
-					if normalizeReasoningLevel(candidate.DefaultReasoningLevel) != sharedDefault {
-						sharedDefault = ""
-						break
-					}
-				}
-				if !stringSliceContains(levels, sharedDefault) {
-					sharedDefault = ""
-				}
-				result.DefaultReasoningLevel = sharedDefault
+				levels["none"] = struct{}{}
 			}
 		}
-	}
-
-	modalitiesKnown := true
-	modalities := normalizeCodexInputModalities(candidates[0].InputModalities)
-	if len(modalities) == 0 {
-		modalitiesKnown = false
-	}
-	for _, candidate := range candidates[1:] {
-		candidateModalities := normalizeCodexInputModalities(candidate.InputModalities)
-		if len(candidateModalities) == 0 {
-			modalitiesKnown = false
-			break
+		for _, level := range normalizeReasoningLevels(candidate.SupportedReasoningLevels) {
+			levels[level] = struct{}{}
 		}
-		modalities = intersectOrderedStrings(modalities, candidateModalities)
-	}
-	if modalitiesKnown && len(modalities) > 0 {
-		result.InputModalities = modalities
-	} else if modalitiesKnown {
-		result.inputModalitiesConflict = true
-	}
-
-	contextKnown := true
-	for i, candidate := range candidates {
-		if candidate.ContextWindow <= 0 {
-			contextKnown = false
-			break
+		if level := normalizeReasoningLevel(candidate.DefaultReasoningLevel); level != "" {
+			defaults[level] = struct{}{}
 		}
-		if i == 0 || candidate.ContextWindow < result.ContextWindow {
+		for _, modality := range normalizeCodexInputModalities(candidate.InputModalities) {
+			modalities[modality] = struct{}{}
+		}
+		if candidate.ContextWindow > result.ContextWindow {
 			result.ContextWindow = candidate.ContextWindow
 		}
 	}
-	if !contextKnown {
-		result.ContextWindow = 0
+	if reasoningKnown {
+		result.Reasoning = &reasoningSupported
+	}
+	if reasoningSupported {
+		result.SupportedReasoningLevels = orderedReasoningLevelSet(levels)
+		if len(defaults) == 1 {
+			for level := range defaults {
+				if stringSliceContains(result.SupportedReasoningLevels, level) {
+					result.DefaultReasoningLevel = level
+				}
+			}
+		}
+	} else if reasoningKnown {
+		result.SupportedReasoningLevels = orderedReasoningLevelSet(levels)
+	}
+	for _, modality := range []string{"text", "image"} {
+		if _, ok := modalities[modality]; ok {
+			result.InputModalities = append(result.InputModalities, modality)
+		}
 	}
 	return result
+}
+
+func orderedReasoningLevelSet(levels map[string]struct{}) []string {
+	ordered := make([]string, 0, len(levels))
+	for _, level := range []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"} {
+		if _, ok := levels[level]; ok {
+			ordered = append(ordered, level)
+		}
+	}
+	return ordered
 }
 
 func applyUpstreamModelMetadataToCodexDescriptor(

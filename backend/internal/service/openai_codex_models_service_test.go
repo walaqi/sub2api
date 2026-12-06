@@ -772,7 +772,7 @@ func TestBuildCodexModelsManifestForGroupUsesSafeFallbackForConflictingAliasTarg
 	require.Equal(t, "shared-alias", models[0]["slug"])
 	require.Equal(t, "shared-alias", models[0]["display_name"])
 	require.Equal(t, "Custom model routed through Sub2API.", models[0]["description"])
-	require.Empty(t, effortsFromManifestModel(t, models[0]))
+	require.Equal(t, []string{"none"}, effortsFromManifestModel(t, models[0]))
 }
 
 // Scenario: a media-only target remains hidden even when exposed through an ordinary alias.
@@ -1068,8 +1068,8 @@ func TestBuildGroupConfiguredCodexModelsManifestExpandsSelectedModelCoveredByWil
 	require.NotContains(t, string(manifest.Body), "gpt-*")
 }
 
-// Scenario: OpenAI 配置目录对暂时不可调度账号取能力交集，且不发布其独有模型。
-func TestBuildGroupConfiguredCodexModelsManifestIntersectsUnschedulableMappedAccounts(t *testing.T) {
+// Scenario: temporarily unschedulable accounts contribute known capabilities without publishing their exclusive models.
+func TestBuildGroupConfiguredCodexModelsManifestUnionsUnschedulableMappedAccounts(t *testing.T) {
 	t.Parallel()
 
 	const groupID int64 = 79
@@ -1109,9 +1109,40 @@ func TestBuildGroupConfiguredCodexModelsManifestIntersectsUnschedulableMappedAcc
 	require.Len(t, models, 1)
 	require.Equal(t, "my-coder", models[0]["slug"])
 	require.Equal(t, "my-coder", models[0]["display_name"])
-	require.Equal(t, []string{"low", "medium", "high"}, effortsFromManifestModel(t, models[0]))
-	require.Equal(t, []any{"text"}, models[0]["input_modalities"])
-	require.EqualValues(t, 272_000, models[0]["context_window"])
+	require.Equal(t, []string{"low", "medium", "high", "xhigh"}, effortsFromManifestModel(t, models[0]))
+	require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+	require.EqualValues(t, 1_000_000, models[0]["context_window"])
+}
+
+func TestBuildGroupConfiguredCodexModelsManifestUnionsKnownMetadataWithMissingInactiveSnapshots(t *testing.T) {
+	t.Parallel()
+
+	const groupID int64 = 82
+	known := newCodexCatalogMappedAccount(188, "gpt-6.2-astra", "GPT-6.2-Astra",
+		[]string{"low", "medium", "high", "xhigh", "max", "ultra"}, []string{"text", "image"}, 272_000, true, nil)
+	known.Type = AccountTypeOAuth
+	known.Credentials["model_mapping"] = map[string]any{"gpt-6.2-astra": "gpt-6.2-astra"}
+	newMissing := func(id int64) Account {
+		return Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey, Status: StatusActive,
+			Credentials: map[string]any{"model_mapping": map[string]any{"gpt-6.2-astra": "gpt-6.2-astra"}}}
+	}
+	for _, catalog := range [][]Account{{newMissing(25), newMissing(26), known}, {known, newMissing(26), newMissing(25)}} {
+		svc := &OpenAIGatewayService{accountRepo: splitCodexModelsAccountRepo{
+			schedulable: map[int64][]Account{groupID: {known}},
+			catalog:     map[int64][]Account{groupID: catalog},
+		}}
+		manifest, configured, err := svc.BuildGroupConfiguredCodexModelsManifest(
+			context.Background(), &Group{ID: groupID, Platform: PlatformOpenAI}, "")
+		require.NoError(t, err)
+		require.True(t, configured)
+		models := decodeCodexManifestModels(t, manifest.Body)
+		require.Len(t, models, 1)
+		require.Equal(t, "gpt-6.2-astra", models[0]["slug"])
+		require.Equal(t, "low", models[0]["default_reasoning_level"])
+		require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, effortsFromManifestModel(t, models[0]))
+		require.Equal(t, []any{"text"}, models[0]["input_modalities"])
+		require.EqualValues(t, configuredCodexFallbackContext, models[0]["context_window"])
+	}
 }
 
 // Scenario: 没有管理员模型配置时保留现有上游发现路径。

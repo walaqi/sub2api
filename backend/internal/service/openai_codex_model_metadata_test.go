@@ -93,8 +93,8 @@ func TestBuildCodexModelsManifestForGroupUsesNoneForExplicitNonReasoningMetadata
 	require.Equal(t, []string{"none"}, effortsFromManifestModel(t, models[0]))
 }
 
-// Scenario: multiple schedulable accounts advertise only their shared capabilities.
-func TestBuildCodexModelsManifestForGroupIntersectsSyncedAccountMetadata(t *testing.T) {
+// Scenario: multiple accounts publish the deduplicated union of their known capabilities.
+func TestBuildCodexModelsManifestForGroupUnionsSyncedAccountMetadata(t *testing.T) {
 	t.Parallel()
 
 	const groupID int64 = 736
@@ -130,14 +130,14 @@ func TestBuildCodexModelsManifestForGroupIntersectsSyncedAccountMetadata(t *test
 	require.NoError(t, err)
 	models := decodeCodexManifestModels(t, body)
 	require.Len(t, models, 1)
-	require.Equal(t, []string{"high"}, effortsFromManifestModel(t, models[0]))
-	require.Equal(t, "high", models[0]["default_reasoning_level"])
-	require.Equal(t, []any{"text"}, models[0]["input_modalities"])
-	require.EqualValues(t, 128_000, models[0]["context_window"])
+	require.Equal(t, []string{"low", "high", "max"}, effortsFromManifestModel(t, models[0]))
+	require.Equal(t, "low", models[0]["default_reasoning_level"])
+	require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+	require.EqualValues(t, 256_000, models[0]["context_window"])
 }
 
 // Scenario: the same public alias may target different models on one platform when complete snapshots can be intersected.
-func TestBuildCodexModelsManifestForGroupIntersectsDifferentMappedTargetsWithoutLeakingAlias(t *testing.T) {
+func TestBuildCodexModelsManifestForGroupUnionsDifferentMappedTargetsWithoutLeakingAlias(t *testing.T) {
 	t.Parallel()
 
 	const groupID int64 = 739
@@ -192,14 +192,14 @@ func TestBuildCodexModelsManifestForGroupIntersectsDifferentMappedTargetsWithout
 		require.Equal(t, "my-coder", models[0]["slug"])
 		require.Equal(t, "my-coder", models[0]["display_name"])
 		require.Equal(t, "Custom model routed through Sub2API.", models[0]["description"])
-		require.Equal(t, []string{"low", "medium", "high"}, effortsFromManifestModel(t, models[0]))
-		require.Equal(t, []any{"text"}, models[0]["input_modalities"])
-		require.EqualValues(t, 272_000, models[0]["context_window"])
+		require.Equal(t, []string{"low", "medium", "high", "xhigh"}, effortsFromManifestModel(t, models[0]))
+		require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+		require.EqualValues(t, 1_000_000, models[0]["context_window"])
 	}
 }
 
-// Scenario: temporarily unschedulable mapped accounts still participate in capability intersection.
-func TestBuildCodexModelsManifestForGroupIntersectsUnschedulableMappedAccounts(t *testing.T) {
+// Scenario: temporarily unschedulable mapped accounts contribute known capabilities to the union.
+func TestBuildCodexModelsManifestForGroupUnionsUnschedulableMappedAccounts(t *testing.T) {
 	t.Parallel()
 
 	const groupID int64 = 741
@@ -236,9 +236,9 @@ func TestBuildCodexModelsManifestForGroupIntersectsUnschedulableMappedAccounts(t
 	require.Len(t, models, 1)
 	require.Equal(t, "my-coder", models[0]["slug"])
 	require.Equal(t, "my-coder", models[0]["display_name"])
-	require.Equal(t, []string{"low", "medium", "high"}, effortsFromManifestModel(t, models[0]))
-	require.Equal(t, []any{"text"}, models[0]["input_modalities"])
-	require.EqualValues(t, 272_000, models[0]["context_window"])
+	require.Equal(t, []string{"low", "medium", "high", "xhigh"}, effortsFromManifestModel(t, models[0]))
+	require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+	require.EqualValues(t, 1_000_000, models[0]["context_window"])
 }
 
 // Scenario: deleting an account can widen the advertised contract.
@@ -340,7 +340,7 @@ func TestBuildCodexModelsManifestForGroupKeepsCrossPlatformAliasAmbiguityClosed(
 	require.Equal(t, []any{"text"}, models[0]["input_modalities"])
 }
 
-func TestBuildCodexModelsManifestForGroupDoesNotAdvertiseNoneWhenAccountReasoningConflicts(t *testing.T) {
+func TestBuildCodexModelsManifestForGroupUnionsReasoningAndNonReasoningAccounts(t *testing.T) {
 	t.Parallel()
 
 	const groupID int64 = 738
@@ -379,9 +379,30 @@ func TestBuildCodexModelsManifestForGroupDoesNotAdvertiseNoneWhenAccountReasonin
 	require.NoError(t, err)
 	models := decodeCodexManifestModels(t, body)
 	require.Len(t, models, 1)
-	_, hasDefault := models[0]["default_reasoning_level"]
-	require.False(t, hasDefault)
-	require.Empty(t, models[0]["supported_reasoning_levels"])
+	require.Equal(t, "low", models[0]["default_reasoning_level"])
+	require.Equal(t, []string{"none", "low", "high"}, effortsFromManifestModel(t, models[0]))
+}
+
+func TestBuildCodexModelsManifestForGroupUsesStableDefaultForDifferentAccountDefaults(t *testing.T) {
+	t.Parallel()
+	reasoning := true
+	newAccount := func(id int64, defaultLevel string) Account {
+		account := Account{ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+			Credentials: map[string]any{"model_mapping": map[string]any{"shared-model": "shared-model"}}}
+		account.SetUpstreamModelMetadataSnapshot(UpstreamModelMetadataSnapshot{Models: map[string]UpstreamModelMetadata{
+			"shared-model": {ID: "shared-model", Reasoning: &reasoning, DefaultReasoningLevel: defaultLevel,
+				SupportedReasoningLevels: []string{"low", "high"}, InputModalities: []string{"text"}, ContextWindow: 128_000},
+		}})
+		return account
+	}
+	for _, accounts := range [][]Account{{newAccount(1, "high"), newAccount(2, "low")}, {newAccount(2, "low"), newAccount(1, "high")}} {
+		body, err := buildCodexModelsManifestForAccounts(PlatformOpenAI, []string{"shared-model"}, accounts, nil, true)
+		require.NoError(t, err)
+		models := decodeCodexManifestModels(t, body)
+		require.Len(t, models, 1)
+		require.Equal(t, []string{"low", "high"}, effortsFromManifestModel(t, models[0]))
+		require.Equal(t, "low", models[0]["default_reasoning_level"])
+	}
 }
 
 func TestExtendCodexReasoningLevelsForModelAddsLocalUltraOnlyForEligibleModels(t *testing.T) {
