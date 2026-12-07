@@ -1119,7 +1119,7 @@ func TestBuildGroupConfiguredCodexModelsManifestUnionsKnownMetadataWithMissingIn
 
 	const groupID int64 = 82
 	known := newCodexCatalogMappedAccount(188, "gpt-6.2-astra", "GPT-6.2-Astra",
-		[]string{"low", "medium", "high", "xhigh", "max", "ultra"}, []string{"text", "image"}, 272_000, true, nil)
+		[]string{"low", "medium", "high", "xhigh", "max", "ultra"}, []string{"text", "image"}, 512_000, true, nil)
 	known.Type = AccountTypeOAuth
 	known.Credentials["model_mapping"] = map[string]any{"gpt-6.2-astra": "gpt-6.2-astra"}
 	newMissing := func(id int64) Account {
@@ -1140,8 +1140,9 @@ func TestBuildGroupConfiguredCodexModelsManifestUnionsKnownMetadataWithMissingIn
 		require.Equal(t, "gpt-6.2-astra", models[0]["slug"])
 		require.Equal(t, "low", models[0]["default_reasoning_level"])
 		require.Equal(t, []string{"low", "medium", "high", "xhigh", "max", "ultra"}, effortsFromManifestModel(t, models[0]))
-		require.Equal(t, []any{"text"}, models[0]["input_modalities"])
-		require.EqualValues(t, configuredCodexFallbackContext, models[0]["context_window"])
+		require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+		require.EqualValues(t, 512_000, models[0]["context_window"])
+		require.EqualValues(t, 512_000, models[0]["max_context_window"])
 	}
 }
 

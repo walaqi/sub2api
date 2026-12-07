@@ -99,7 +99,7 @@ func TestBuildCodexModelsManifestForGroupUnionsSyncedAccountMetadata(t *testing.
 
 	const groupID int64 = 736
 	reasoning := true
-	newAccount := func(id int64, levels, modalities []string, contextWindow int64) Account {
+	newAccount := func(id int64, levels, modalities []string, contextWindow, maxOutputTokens int64) Account {
 		account := Account{
 			ID: id, Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
 			Credentials: map[string]any{
@@ -113,27 +113,32 @@ func TestBuildCodexModelsManifestForGroupUnionsSyncedAccountMetadata(t *testing.
 				SupportedReasoningLevels: levels,
 				InputModalities:          modalities,
 				ContextWindow:            contextWindow,
+				MaxOutputTokens:          maxOutputTokens,
 			},
 		}})
 		return account
 	}
-	svc := &GatewayService{accountRepo: codexModelsVisibilityAccountRepo{byGroup: map[int64][]Account{
-		groupID: {
-			newAccount(26, []string{"low", "high"}, []string{"text", "image"}, 256_000),
-			newAccount(27, []string{"high", "max"}, []string{"text"}, 128_000),
-		},
-	}}}
-
-	body, err := svc.BuildCodexModelsManifestForGroup(
-		context.Background(), &Group{ID: groupID, Platform: PlatformComposite}, "", []string{"shared-model"},
-	)
-	require.NoError(t, err)
-	models := decodeCodexManifestModels(t, body)
-	require.Len(t, models, 1)
-	require.Equal(t, []string{"low", "high", "max"}, effortsFromManifestModel(t, models[0]))
-	require.Equal(t, "low", models[0]["default_reasoning_level"])
-	require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
-	require.EqualValues(t, 256_000, models[0]["context_window"])
+	imageAccount := newAccount(26, []string{"low", "high"}, []string{"text", "image"}, 256_000, 32_000)
+	textAccount := newAccount(27, []string{"high", "max"}, []string{"text"}, 128_000, 64_000)
+	for _, accounts := range [][]Account{{imageAccount, textAccount}, {textAccount, imageAccount}} {
+		metadata, ok := groupCodexModelMetadata(PlatformOpenAI, "shared-model", accounts, nil, true)
+		require.True(t, ok)
+		require.EqualValues(t, 64_000, metadata.MaxOutputTokens)
+		svc := &GatewayService{accountRepo: codexModelsVisibilityAccountRepo{byGroup: map[int64][]Account{
+			groupID: accounts,
+		}}}
+		body, err := svc.BuildCodexModelsManifestForGroup(
+			context.Background(), &Group{ID: groupID, Platform: PlatformComposite}, "", []string{"shared-model"},
+		)
+		require.NoError(t, err)
+		models := decodeCodexManifestModels(t, body)
+		require.Len(t, models, 1)
+		require.Equal(t, []string{"low", "high", "max"}, effortsFromManifestModel(t, models[0]))
+		require.Equal(t, "low", models[0]["default_reasoning_level"])
+		require.Equal(t, []any{"text", "image"}, models[0]["input_modalities"])
+		require.EqualValues(t, 256_000, models[0]["context_window"])
+		require.EqualValues(t, 256_000, models[0]["max_context_window"])
+	}
 }
 
 // Scenario: the same public alias may target different models on one platform when complete snapshots can be intersected.

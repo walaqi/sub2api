@@ -47,7 +47,6 @@ func groupCodexModelMetadata(
 	}
 	publicAlias := upstreamModel != modelID
 	candidates := make([]UpstreamModelMetadata, 0)
-	missingMetadata := false
 	for i := range accounts {
 		account := &accounts[i]
 		if account.Platform != platform {
@@ -70,7 +69,6 @@ func groupCodexModelMetadata(
 		}
 		metadata, ok := account.GetUpstreamModelMetadata(lookupModel)
 		if !ok {
-			missingMetadata = true
 			continue
 		}
 		candidates = append(candidates, metadata)
@@ -79,12 +77,6 @@ func groupCodexModelMetadata(
 		return codexModelMetadataOverride{}, false
 	}
 	metadata := unionUpstreamModelMetadata(modelID, candidates)
-	// A missing snapshot is not evidence that the account supports image input
-	// or a larger context window. Keep these fields conservative in that case.
-	if missingMetadata {
-		metadata.InputModalities = nil
-		metadata.ContextWindow = 0
-	}
 	if publicAlias {
 		metadata.DisplayName = modelID
 		metadata.Description = configuredCodexCustomDescription
@@ -143,6 +135,9 @@ func unionUpstreamModelMetadata(modelID string, candidates []UpstreamModelMetada
 		}
 		if candidate.ContextWindow > result.ContextWindow {
 			result.ContextWindow = candidate.ContextWindow
+		}
+		if candidate.MaxOutputTokens > result.MaxOutputTokens {
+			result.MaxOutputTokens = candidate.MaxOutputTokens
 		}
 	}
 	if reasoningKnown {
